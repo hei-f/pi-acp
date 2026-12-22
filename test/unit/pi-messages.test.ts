@@ -1,6 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { normalizePiMessageText, piAssistantReplayChunks } from '../../src/acp/translate/pi-messages.js'
+import {
+  displayedCustomMessageText,
+  normalizePiMessageText,
+  piAssistantReplayChunks
+} from '../../src/acp/translate/pi-messages.js'
+import {
+  AUTOMATIC_RULE_INJECTION_CUSTOM_TYPES,
+  RULE_INJECTION_CUSTOM_TYPE,
+  RULE_INJECTION_TEXT
+} from '../helpers/rule-injections.js'
 
 test('normalizePiMessageText: supports string', () => {
   assert.equal(normalizePiMessageText('hello'), 'hello')
@@ -43,5 +52,40 @@ test('piAssistantReplayChunks: skips redacted and empty thinking', () => {
       { type: 'text', text: 'done' }
     ]),
     [{ sessionUpdate: 'agent_message_chunk', text: 'done' }]
+  )
+})
+
+test('displayedCustomMessageText: hides automatic rule injections by customType, not by body', () => {
+  for (const customType of AUTOMATIC_RULE_INJECTION_CUSTOM_TYPES) {
+    assert.equal(
+      displayedCustomMessageText({ role: 'custom', customType, content: RULE_INJECTION_TEXT, display: true }),
+      '',
+      customType
+    )
+  }
+  assert.equal(
+    displayedCustomMessageText({
+      role: 'custom',
+      customType: RULE_INJECTION_CUSTOM_TYPE,
+      content: RULE_INJECTION_TEXT,
+      display: false
+    }),
+    ''
+  )
+  assert.equal(
+    displayedCustomMessageText({ role: 'custom', customType: 'ping', content: RULE_INJECTION_TEXT, display: true }),
+    `\n\n${RULE_INJECTION_TEXT}\n\n`
+  )
+  assert.equal(
+    displayedCustomMessageText({ role: 'custom', content: RULE_INJECTION_TEXT, display: true }),
+    `\n\n${RULE_INJECTION_TEXT}\n\n`
+  )
+  assert.equal(
+    displayedCustomMessageText({
+      role: 'assistant',
+      customType: RULE_INJECTION_CUSTOM_TYPE,
+      content: RULE_INJECTION_TEXT
+    }),
+    ''
   )
 })
