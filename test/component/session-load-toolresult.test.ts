@@ -5,6 +5,7 @@ import { resolve } from 'node:path'
 import { PiAcpAgent } from '../../src/acp/agent.js'
 import { FakeAgentSideConnection, asAgentConn } from '../helpers/fakes.js'
 import { PiRpcProcess } from '../../src/pi-rpc/process.js'
+import { RULE_INJECTION_CUSTOM_TYPE, RULE_INJECTION_TEXT, RULE_NUDGE_CUSTOM_TYPE } from '../helpers/rule-injections.js'
 
 class FakeStore {
   get(_sessionId: string) {
@@ -169,6 +170,54 @@ test('PiAcpAgent: loadSession replays custom messages an extension displayed, in
     'agent_message_chunk:\n\npong abc\n\n',
     'agent_message_chunk:done'
   ])
+})
+
+test('PiAcpAgent: loadSession hides automatic rule injections by customType while keeping same-text replies', async t => {
+  t.mock.method(PiRpcProcess, 'spawn', async () => ({
+    onEvent: () => () => {},
+    getMessages: async () => ({
+      messages: [
+        { role: 'custom', customType: RULE_INJECTION_CUSTOM_TYPE, content: RULE_INJECTION_TEXT, display: true },
+        { role: 'custom', customType: RULE_NUDGE_CUSTOM_TYPE, content: RULE_INJECTION_TEXT, display: true },
+        { role: 'custom', customType: 'ping', content: RULE_INJECTION_TEXT, display: true },
+        { role: 'assistant', content: [{ type: 'text', text: RULE_INJECTION_TEXT }] },
+        {
+          role: 'toolResult',
+          toolCallId: 'call_quiet',
+          toolName: 'read',
+          content: [{ type: 'text', text: 'ordinary tool output' }],
+          isError: false
+        }
+      ]
+    }),
+    getAvailableThinkingLevels: async () => ['medium'],
+    getAvailableModels: async () => ({ models: [] }),
+    getState: async () => ({ thinkingLevel: 'medium' })
+  }))
+  const conn = new FakeAgentSideConnection()
+  const agent = new PiAcpAgent(asAgentConn(conn))
+  Object.defineProperty(agent, 'store', { value: new FakeStore() })
+
+  await agent.loadSession({ sessionId: 's1', cwd: '/tmp/project', mcpServers: [] })
+
+  const updates = conn.updates.map(u => (u as any).update)
+  assert.deepEqual(
+    updates.filter(update => update?.sessionUpdate === 'agent_message_chunk').map(update => update.content.text),
+    [`\n\n${RULE_INJECTION_TEXT}\n\n`, RULE_INJECTION_TEXT]
+  )
+  assert.equal(
+    updates.some(update => update?.sessionUpdate === 'tool_call' && update.toolCallId === 'call_quiet'),
+    true
+  )
+  assert.equal(
+    updates.some(
+      update =>
+        update?.sessionUpdate === 'tool_call_update' &&
+        update.toolCallId === 'call_quiet' &&
+        update.status === 'completed'
+    ),
+    true
+  )
 })
 
 test('PiAcpAgent: a failed history replay closes the session rather than leaving it silent', async t => {

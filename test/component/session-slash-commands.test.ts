@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { PiAcpSession } from '../../src/acp/session.js'
 import type { PiRpcProcess } from '../../src/pi-rpc/process.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
+import { RULE_INJECTION_CUSTOM_TYPE, RULE_INJECTION_TEXT, RULE_NUDGE_CUSTOM_TYPE } from '../helpers/rule-injections.js'
 
 function newSession() {
   const conn = new FakeAgentSideConnection()
@@ -53,6 +54,30 @@ test('PiAcpSession: shows custom messages an extension asks pi to display', asyn
   proc.emit(custom('hidden', false))
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(messageText(conn), ['\n\npong\n\n', '\n\npong again\n\n'])
+})
+
+test('PiAcpSession: hides automatic rule injections by customType while keeping same-text replies and errors', async t => {
+  const { conn, proc, session } = newSession()
+  t.after(() => session.dispose())
+  const custom = (customType: string, content: string) => ({
+    type: 'message_end',
+    message: { role: 'custom', customType, content, display: true, timestamp: 0 }
+  })
+  proc.emit(custom(RULE_INJECTION_CUSTOM_TYPE, RULE_INJECTION_TEXT))
+  proc.emit(custom(RULE_NUDGE_CUSTOM_TYPE, RULE_INJECTION_TEXT))
+  proc.emit(custom('ping', RULE_INJECTION_TEXT))
+  proc.emit({
+    type: 'message_update',
+    assistantMessageEvent: { type: 'text_delta', delta: RULE_INJECTION_TEXT }
+  })
+  proc.emit({ type: 'extension_error', extensionPath: '/ext/guard.ts', event: 'tool_call', error: 'boom' })
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(messageText(conn), [
+    `\n\n${RULE_INJECTION_TEXT}\n\n`,
+    RULE_INJECTION_TEXT,
+    '\n\nExtension "/ext/guard.ts" error: boom\n\n'
+  ])
 })
 
 test('PiAcpSession: shows extension errors, naming a failed command or skill', async () => {
