@@ -4,8 +4,7 @@ import type {
   PermissionOption,
   SessionUpdate,
   ToolCallContent,
-  ToolCallLocation,
-  ToolKind
+  ToolCallLocation
 } from '@agentclientprotocol/sdk/unstable'
 import { RequestError } from '@agentclientprotocol/sdk/unstable'
 import type { AcpClient } from './connection.js'
@@ -32,8 +31,9 @@ import {
   bashTerminalOutputMeta,
   isBashTool
 } from './translate/bash.js'
-import { toolResultToText } from './translate/pi-tools.js'
+import { getToolPath, toToolCallLocations, toToolKind, toolResultToText } from './translate/pi-tools.js'
 import { displayedCustomMessageText, isSavedCustomMessage } from './translate/pi-messages.js'
+import { SubagentTracker, isSubagentTool } from './subagents.js'
 
 type SessionCreateParams = {
   cwd: string
@@ -41,6 +41,8 @@ type SessionCreateParams = {
   conn: AcpClient
   piCommand?: string
   formElicitation?: FormElicitationSupport
+  supportsSubagents?: boolean
+  sessionFile?: string | null
 }
 
 export type StopReason = 'end_turn' | 'max_tokens' | 'cancelled'
@@ -143,13 +145,6 @@ function findUniqueLineNumber(text: string, needle: string): number | undefined 
   return line
 }
 
-function getToolPath(args: unknown): string | undefined {
-  const record = args as { path?: unknown; file_path?: unknown } | null | undefined
-  if (typeof record?.path === 'string') return record.path
-  if (typeof record?.file_path === 'string') return record.file_path
-  return undefined
-}
-
 // Match pi's current edit schema: { path, edits: [{ oldText, newText }] }, with
 // legacy top-level oldText/newText still accepted. Pi also normalizes stringified edits.
 // https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/tools/edit.ts
@@ -205,25 +200,6 @@ function getEditOldTexts(args: unknown): string[] {
   }
 
   return oldTexts
-}
-
-export function toToolCallLocations(
-  toolName: string,
-  args: unknown,
-  cwd: string,
-  line?: number
-): ToolCallLocation[] | undefined {
-  const path = getToolPath(args)
-  if (!path) return undefined
-
-  if (toolName === 'read') {
-    // pi's offset and ACP's line are both 1-based.
-    const offset = (args as { offset?: unknown }).offset
-    line = typeof offset === 'number' && Number.isSafeInteger(offset) && offset > 0 ? offset : undefined
-  }
-
-  const resolvedPath = isAbsolute(path) ? path : resolvePath(cwd, path)
-  return [{ path: resolvedPath, ...(typeof line === 'number' ? { line } : {}) }]
 }
 
 export class SessionManager {
@@ -289,7 +265,9 @@ export class SessionManager {
       conn: params.conn,
       autoTitle: true,
       announced: false,
-      formElicitation: params.formElicitation
+      formElicitation: params.formElicitation,
+      supportsSubagents: params.supportsSubagents,
+      sessionFile: sessionFile
     })
 
     this.sessions.set(sessionId, session)
@@ -321,7 +299,9 @@ export class SessionManager {
       conn: params.conn,
       autoTitle: false,
       announced: false,
-      formElicitation: params.formElicitation
+      formElicitation: params.formElicitation,
+      supportsSubagents: params.supportsSubagents,
+      sessionFile: params.sessionFile
     })
 
     this.sessions.set(sessionId, session)
@@ -337,7 +317,9 @@ export class PiAcpSession {
   private startupInfo: string | null = null
   private announced: boolean
   // `customMessage`: the pi message behind the update, which a session/load replay may already have shown.
-  private readonly heldUpdates: Array<{ update: SessionUpdate; customMessage?: unknown }> = []
+  private readonly heldUpdates: Array<{ sessionId?: string; update: SessionUpdate; customMessage?: unknown }> = []
+  private inSubagentReplay = false
+  private subagentResumeGate: { promise: Promise<void>; resolve: () => void } | null = null
   private readonly announcedSignal: { promise: Promise<void>; resolve: () => void } = (() => {
     let resolve = () => {}
     const promise = new Promise<void>(r => (resolve = r))
@@ -392,6 +374,8 @@ export class PiAcpSession {
   private toolCallsHeldByDialog = new Set<string>()
   private openExtensionDialogs = 0
   private bashOutputSnapshots = new Map<string, string>()
+  private readonly subagentToolCallIds = new Set<string>()
+  private readonly subagents: SubagentTracker | null
 
   // Ensure `session/update` notifications are sent in order and can be awaited
   // before completing a `session/prompt` request.
@@ -436,6 +420,10 @@ export class PiAcpSession {
     /** False until the client knows the session; see announce(). */
     announced?: boolean
     formElicitation?: FormElicitationSupport
+    supportsSubagents?: boolean
+    sessionFile?: string | null
+    subagentPollIntervalMs?: number
+    subagentNow?: () => number
   }) {
     this.sessionId = opts.sessionId
     this.cwd = opts.cwd
@@ -446,13 +434,56 @@ export class PiAcpSession {
     this.announced = opts.announced ?? true
     if (this.announced) this.announcedSignal.resolve()
     this.formElicitation = opts.formElicitation ?? { enabled: false }
+    this.subagents = opts.supportsSubagents
+      ? new SubagentTracker({
+          parentSessionId: this.sessionId,
+          parentCwd: this.cwd,
+          parentSessionFile: opts.sessionFile ?? null,
+          publish: (sessionId, update) => this.emitForSession(sessionId, update),
+          pollIntervalMs: opts.subagentPollIntervalMs,
+          now: opts.subagentNow
+        })
+      : null
 
     this.unsubscribeEvents = this.proc.onEvent(ev => this.handlePiEvent(ev))
     this.unsubscribeExit = this.proc.onExit?.(error => this.fail(error)) ?? (() => {})
   }
 
+  /** Replays a recorded `subagent` tool call during `session/load`, in order with the parent's history. */
+  async replaySubagentCall(toolCallId: string, args: unknown, result: unknown): Promise<void> {
+    this.inSubagentReplay = true
+    try {
+      this.subagents?.replay(toolCallId, args, result)
+    } finally {
+      this.inSubagentReplay = false
+    }
+    await this.flushEmits()
+  }
+
+  /** Holds prompts until `resumeSubagents` runs after the load response. */
+  deferSubagentResume(): void {
+    if (!this.subagents || this.subagentResumeGate) return
+    let resolve = () => {}
+    const promise = new Promise<void>(r => (resolve = r))
+    this.subagentResumeGate = { promise, resolve }
+  }
+
+  private resolveSubagentResumeGate(): void {
+    const gate = this.subagentResumeGate
+    if (!gate) return
+    this.subagentResumeGate = null
+    gate.resolve()
+  }
+
+  /** Call once `session/load` has been answered: work state sent before that counts as history. */
+  resumeSubagents(): void {
+    this.subagents?.resume()
+    this.resolveSubagentResumeGate()
+  }
+
   dispose(): void {
     if (this.disposed) return
+    this.subagents?.dispose()
     this.disposed = true
     this.cancelRequested = true
     this.unsubscribeEvents()
@@ -463,6 +494,7 @@ export class PiAcpSession {
 
   private settleTurns(error?: Error): void {
     this.announcedSignal.resolve()
+    this.resolveSubagentResumeGate()
     this.releaseAnswer()
     const turns = [...(this.pendingTurn ? [this.pendingTurn] : []), ...this.turnQueue.splice(0)]
     this.pendingTurn = null
@@ -476,6 +508,9 @@ export class PiAcpSession {
 
   private fail(error: Error): void {
     if (this.disposed || this.terminalError) return
+    this.subagents?.dispose()
+    this.unsubscribeEvents()
+    this.unsubscribeExit()
     this.failUnfinishedToolCalls()
     this.terminalError = toPromptError(error)
     this.settleTurns(this.cancelRequested ? undefined : this.terminalError)
@@ -504,15 +539,14 @@ export class PiAcpSession {
   async prompt(message: string, images: unknown[] = [], title?: string): Promise<StopReason> {
     if (this.terminalError) throw this.terminalError
     if (this.disposed) throw RequestError.invalidParams(`Session is closed: ${this.sessionId}`)
-    // A prompt that arrives while session/load replays history runs once the session is announced,
-    // so its output isn't held past the end of its turn.
-    if (!this.announced) {
-      const cancelCount = this.cancelCount
-      await this.announcedSignal.promise
-      if (this.terminalError) throw this.terminalError
-      if (this.disposed) throw RequestError.invalidParams(`Session is closed: ${this.sessionId}`)
-      if (this.cancelCount !== cancelCount) return 'cancelled'
-    }
+    // A prompt that arrives while session/load replays history runs once the session is announced
+    // and its subagent tracker has resumed, so output isn't held past the end of its turn.
+    const cancelCount = this.cancelCount
+    if (!this.announced) await this.announcedSignal.promise
+    if (this.subagentResumeGate) await this.subagentResumeGate.promise
+    if (this.terminalError) throw this.terminalError
+    if (this.disposed) throw RequestError.invalidParams(`Session is closed: ${this.sessionId}`)
+    if (this.cancelCount !== cancelCount) return 'cancelled'
     const turnPromise = new Promise<StopReason>((resolve, reject) => {
       const queued: QueuedTurn = { message, images, title, resolve, reject }
 
@@ -569,6 +603,7 @@ export class PiAcpSession {
     // Cancel current and clear any queued prompts.
     this.cancelRequested = true
     this.cancelCount++
+    this.subagents?.onParentCancelled()
 
     if (this.turnQueue.length) {
       const queued = this.turnQueue.splice(0, this.turnQueue.length)
@@ -658,10 +693,14 @@ export class PiAcpSession {
     this.announced = true
     this.sendStartupInfoIfPending()
     const replayed = [...replayedHistory]
-    for (const { update, customMessage } of this.heldUpdates.splice(0)) {
+    for (const { sessionId, update: heldUpdate, customMessage } of this.heldUpdates.splice(0)) {
       const saved = customMessage ? replayed.findIndex(m => isSavedCustomMessage(m, customMessage)) : -1
-      if (saved === -1) this.emitImmediate(update)
-      else replayed.splice(saved, 1)
+      if (saved !== -1) {
+        replayed.splice(saved, 1)
+        continue
+      }
+      if (sessionId === undefined) this.emitImmediate(heldUpdate)
+      else this.queueSessionUpdate(sessionId, heldUpdate)
     }
     this.announcedSignal.resolve()
   }
@@ -742,6 +781,27 @@ export class PiAcpSession {
     // text before queueing the event, then start a fresh delta batch afterward.
     this.flushDeltaBuffer()
     this.emitImmediate(update, customMessage)
+  }
+
+  private emitForSession(sessionId: string, update: SessionUpdate): void {
+    if (this.disposed) return
+    if (!this.announced && !this.inSubagentReplay) {
+      this.flushDeltaBuffer()
+      this.heldUpdates.push({ sessionId, update })
+      return
+    }
+    this.flushDeltaBuffer()
+    this.queueSessionUpdate(sessionId, update)
+  }
+
+  private queueSessionUpdate(sessionId: string, update: SessionUpdate): void {
+    // Load replay writes tracker updates while the session is still unannounced; serialize them
+    // on the same chain as the parent's direct history updates so order is preserved.
+    this.lastEmit = this.lastEmit
+      .then(() => this.conn.sessionUpdate({ sessionId, update }))
+      .catch(() => {
+        // Ignore notification errors (client may have gone away).
+      })
   }
 
   private async flushEmits(): Promise<void> {
@@ -926,8 +986,14 @@ export class PiAcpSession {
    * keeps showing them as running.
    */
   private failUnfinishedToolCalls(): void {
-    for (const toolCallId of [...this.currentToolCalls.keys()]) {
-      this.emit({ sessionUpdate: 'tool_call_update', toolCallId, status: 'failed' })
+    const toolCallIds = new Set([...this.currentToolCalls.keys(), ...this.subagentToolCallIds])
+    for (const toolCallId of toolCallIds) {
+      if (this.currentToolCalls.has(toolCallId)) {
+        this.emit({ sessionUpdate: 'tool_call_update', toolCallId, status: 'failed' })
+      }
+      if (this.subagentToolCallIds.has(toolCallId)) {
+        this.subagents?.abandon(toolCallId, this.cancelRequested ? 'cancelled' : 'unknown')
+      }
       this.cleanupToolCall(toolCallId)
     }
   }
@@ -940,6 +1006,7 @@ export class PiAcpSession {
     this.fileMutationToolCallIds.delete(toolCallId)
     this.bashToolCallIds.delete(toolCallId)
     this.bashOutputSnapshots.delete(toolCallId)
+    this.subagentToolCallIds.delete(toolCallId)
   }
 
   private startTurn(t: QueuedTurn): void {
@@ -1204,6 +1271,8 @@ export class PiAcpSession {
           })
         }
 
+        if (this.subagents && isSubagentTool(toolName)) this.subagentToolCallIds.add(toolCallId)
+        this.subagents?.onToolStart(toolCallId, toolName, args)
         break
       }
 
@@ -1223,6 +1292,7 @@ export class PiAcpSession {
 
         const text = this.fileMutationToolCallIds.has(toolCallId) ? '' : toolResultToText(partial)
 
+        const hideRawOutput = this.fileMutationToolCallIds.has(toolCallId) || this.subagentToolCallIds.has(toolCallId)
         this.emit({
           sessionUpdate: 'tool_call_update',
           toolCallId,
@@ -1230,8 +1300,9 @@ export class PiAcpSession {
           content: text
             ? ([{ type: 'content', content: { type: 'text', text } }] satisfies ToolCallContent[])
             : undefined,
-          ...(this.fileMutationToolCallIds.has(toolCallId) ? {} : { rawOutput: partial })
+          ...(hideRawOutput ? {} : { rawOutput: partial })
         })
+        this.subagents?.onToolUpdate(toolCallId, partial)
         break
       }
 
@@ -1282,14 +1353,16 @@ export class PiAcpSession {
           content = [{ type: 'content', content: { type: 'text', text } }] satisfies ToolCallContent[]
         }
 
+        const hideRawOutput = hasStructuredDiff || this.subagentToolCallIds.has(toolCallId)
         this.emit({
           sessionUpdate: 'tool_call_update',
           toolCallId,
           status: isError ? 'failed' : 'completed',
           content,
-          ...(hasStructuredDiff ? {} : { rawOutput: result })
+          ...(hideRawOutput ? {} : { rawOutput: result })
         })
 
+        this.subagents?.onToolEnd(toolCallId, result, isError)
         this.cleanupToolCall(toolCallId)
         break
       }
@@ -1674,18 +1747,4 @@ function formatAutoRetryMessage(ev: PiRpcEvent): string {
   if (delayMs > 0 && delaySeconds === 0) delaySeconds = 1
 
   return `Retrying (attempt ${attempt}/${maxAttempts}, waiting ${delaySeconds}s)...${suffix}`
-}
-
-export function toToolKind(toolName: string): ToolKind {
-  switch (toolName) {
-    case 'read':
-      return 'read'
-    case 'write':
-    case 'edit':
-      return 'edit'
-    case 'bash':
-      return 'execute'
-    default:
-      return 'other'
-  }
 }

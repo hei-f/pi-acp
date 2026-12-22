@@ -38,14 +38,18 @@ export function piAssistantReplayChunks(content: unknown): AssistantReplayChunk[
   return chunks
 }
 
+const HIDDEN_CUSTOM_MESSAGE_TYPES = new Set(['pi-rules-injection', 'pi-rules-nudge'])
+
 /**
  * Text of a custom message an extension asked pi to display (`display: true`), or '' otherwise.
  * Clients join adjacent agent chunks, so it is set off as its own paragraph.
+ * Automatic rule injections are hidden by their custom type.
  */
 export function displayedCustomMessageText(message: unknown): string {
   if (!message || typeof message !== 'object') return ''
-  const m = message as { role?: unknown; display?: unknown; content?: unknown }
+  const m = message as { role?: unknown; display?: unknown; customType?: unknown; content?: unknown }
   if (m.role !== 'custom' || m.display !== true) return ''
+  if (typeof m.customType === 'string' && HIDDEN_CUSTOM_MESSAGE_TYPES.has(m.customType)) return ''
   const text = normalizePiMessageText(m.content).trim()
   return text ? `\n\n${text}\n\n` : ''
 }

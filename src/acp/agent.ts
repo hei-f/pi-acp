@@ -28,14 +28,15 @@ import {
   type ForkSessionResponse
 } from '@agentclientprotocol/sdk/unstable'
 import { getAuthMethods } from './auth.js'
+import { clientSupportsSubagents, isSubagentTool } from './subagents.js'
 import type { AcpClient } from './connection.js'
-import { SessionManager, toToolCallLocations, toToolKind, type PiAcpSession } from './session.js'
+import { SessionManager, type PiAcpSession } from './session.js'
 import { SessionStore } from './session-store.js'
 import type { FormElicitationSupport } from './extension-ui-form.js'
 import { PiRpcProcess, PiRpcSpawnError } from '../pi-rpc/process.js'
 import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
 import { displayedCustomMessageText, piAssistantReplayChunks, normalizePiMessageText } from './translate/pi-messages.js'
-import { toolResultToText } from './translate/pi-tools.js'
+import { toToolCallLocations, toToolKind, toolResultToText } from './translate/pi-tools.js'
 import {
   bashCommand,
   bashExitCode,
@@ -160,6 +161,7 @@ export class PiAcpAgent {
 
   // Remember recent session cwd and use it as the default filter.
   private lastSessionCwd: string | null = null
+  private supportsSubagents = false
 
   // Whether the client advertised form elicitation at initialize.
   private readonly clientFormElicitation: FormElicitationSupport = { enabled: false }
@@ -268,7 +270,9 @@ export class PiAcpAgent {
         mcpServers: opts?.mcpServers ?? [],
         conn: this.conn,
         proc,
-        formElicitation: this.clientFormElicitation
+        formElicitation: this.clientFormElicitation,
+        supportsSubagents: this.supportsSubagents,
+        sessionFile: stored.sessionFile
       })
       if (opts?.announce !== false) session.announce()
 
@@ -294,6 +298,7 @@ export class PiAcpAgent {
     const supportedVersion = 1
     const requested = params.protocolVersion
     this.clientFormElicitation.enabled = Boolean(params.clientCapabilities?.elicitation?.form)
+    this.supportsSubagents = clientSupportsSubagents(params.clientCapabilities)
 
     return {
       protocolVersion: requested === supportedVersion ? requested : supportedVersion,
@@ -353,7 +358,8 @@ export class PiAcpAgent {
       mcpServers: params.mcpServers,
       conn: this.conn,
       piCommand: process.env.PI_ACP_PI_COMMAND,
-      formElicitation: this.clientFormElicitation
+      formElicitation: this.clientFormElicitation,
+      supportsSubagents: this.supportsSubagents
     })
 
     // Fetch state + models once (parallel) to reduce startup latency.
@@ -431,12 +437,10 @@ export class PiAcpAgent {
     const piVersion = await piVersionPromise
     const updateNotice = await updateNoticePromise
 
-    // If quietStartup is enabled, suppress the full "startup info" prelude, but still surface
-    // the "New version available" notice (if any) since it's high-signal and actionable.
-    const preludeText = quietStartup
-      ? updateNotice
-        ? updateNotice + '\n'
-        : ''
+    // Startup resources stay in session metadata; the chat keeps only actionable update notices.
+    const chatStartupText = updateNotice ? updateNotice + '\n' : ''
+    const startupInfoText = quietStartup
+      ? chatStartupText
       : buildStartupInfo({
           cwd: params.cwd,
           piCommands,
@@ -444,7 +448,7 @@ export class PiAcpAgent {
           updateNotice
         })
 
-    if (preludeText) session.setStartupInfo(preludeText)
+    if (chatStartupText) session.setStartupInfo(chatStartupText)
 
     const response = {
       sessionId: session.sessionId,
@@ -453,7 +457,7 @@ export class PiAcpAgent {
       modes,
       _meta: {
         piAcp: {
-          startupInfo: preludeText || null
+          startupInfo: startupInfoText || null
         }
       }
     }
@@ -1191,6 +1195,7 @@ export class PiAcpAgent {
             continue
           }
 
+          const subagentTool = this.supportsSubagents && isSubagentTool(toolName)
           // Create a synthetic ACP tool call to render historic tool usage.
           await this.conn.sessionUpdate({
             sessionId: session.sessionId,
@@ -1202,7 +1207,7 @@ export class PiAcpAgent {
               status: isError ? 'failed' : 'completed',
               locations: toToolCallLocations(toolName, toolInput, params.cwd),
               rawInput: toolInput ?? null,
-              rawOutput: m
+              ...(subagentTool ? {} : { rawOutput: m })
             }
           })
 
@@ -1214,9 +1219,13 @@ export class PiAcpAgent {
               toolCallId,
               status: isError ? 'failed' : 'completed',
               content: text ? [{ type: 'content', content: { type: 'text', text } }] : null,
-              rawOutput: m
+              ...(subagentTool ? {} : { rawOutput: m })
             }
           })
+
+          if (opts.replayHistory && isSubagentTool(toolName)) {
+            await session.replaySubagentCall(toolCallId, toolInput, m)
+          }
         }
       }
 
@@ -1239,9 +1248,13 @@ export class PiAcpAgent {
       }
     }
 
+    // New prompts wait until the post-response timer resumes subagent tracking.
+    if (opts.replayHistory) session.deferSubagentResume?.()
+
     // Advertise slash commands after the response so the client knows the session exists.
     setTimeout(() => {
       void (async () => {
+        session.resumeSubagents()
         await session.publishContextUsage()
         await this.publishAvailableCommands(session.sessionId, await listPiCommands(proc), enableSkillCommands)
       })()
@@ -1302,7 +1315,9 @@ export class PiAcpAgent {
         mcpServers: params.mcpServers ?? [],
         conn: this.conn,
         proc,
-        formElicitation: this.clientFormElicitation
+        formElicitation: this.clientFormElicitation,
+        supportsSubagents: this.supportsSubagents,
+        sessionFile: forkFile
       })
       this.freshForks.add(forkId)
       this.lastSessionCwd = params.cwd
