@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path'
 import { PiAcpSession } from '../../src/acp/session.js'
 import type { PiRpcProcess } from '../../src/pi-rpc/process.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
+import { backgroundLaunchResult, backgroundNotificationMessage } from '../helpers/background-bash.js'
 
 // Assistant text and reasoning deltas are batched for 100-250 ms before they are sent.
 const afterDeltaWindow = () => new Promise(r => setTimeout(r, 270))
@@ -1531,4 +1532,368 @@ test('PiAcpSession: cancelled turn still reports cancelled after usage publish',
     conn.updates.filter(u => u.update.sessionUpdate === 'usage_update').map(u => u.update),
     [{ sessionUpdate: 'usage_update', used: 42, size: 100 }]
   )
+})
+
+// --- background bash ---
+
+const backgroundCustom = (
+  tasks: Parameters<typeof backgroundNotificationMessage>[0],
+  opts?: Parameters<typeof backgroundNotificationMessage>[1]
+) => ({ type: 'message_end', message: backgroundNotificationMessage(tasks, opts) })
+
+const toolCardUpdates = (conn: FakeAgentSideConnection, toolCallId: string) =>
+  conn.updates
+    .map(({ update }) => update as any)
+    .filter(update => update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')
+    .filter(update => update.toolCallId === toolCallId)
+
+test('PiAcpSession: background bash card stays running until its terminal notification arrives', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  const session = newSession(conn, proc)
+  const turn = session.prompt('go')
+  proc.emit({ type: 'agent_start' })
+  proc.emit({
+    type: 'tool_execution_start',
+    toolCallId: 't1',
+    toolName: 'bash',
+    args: { command: 'sleep 5', run_in_background: true }
+  })
+  proc.emit({
+    type: 'tool_execution_end',
+    toolCallId: 't1',
+    isError: false,
+    result: backgroundLaunchResult('b2aee364b', 'slow')
+  })
+  await tick()
+
+  let updates = toolCardUpdates(conn, 't1')
+  assert.equal(
+    updates.some(u => u.status === 'completed' || u.status === 'failed'),
+    false
+  )
+  assert.equal(
+    updates.some(u => u._meta?.terminal_exit),
+    false
+  )
+  assert.equal(updates.at(-1)._meta.terminal_output.terminal_id, 't1')
+  assert.match(updates.at(-1)._meta.terminal_output.data, /Started background task slow \(b2aee364b\)/)
+  assert.equal(chunkTexts(conn).join('').includes('background-task-notification'), false)
+
+  proc.emit(
+    backgroundCustom([
+      {
+        taskId: 'b2aee364b',
+        taskName: 'slow',
+        status: 'completed',
+        exitCode: 0,
+        summaryTail: 'final line'
+      }
+    ])
+  )
+  await tick()
+
+  updates = toolCardUpdates(conn, 't1')
+  const settled = updates.filter(u => u.status === 'completed')
+  assert.equal(settled.length, 1)
+  assert.deepEqual(settled[0]._meta.terminal_exit, { terminal_id: 't1', exit_code: 0, signal: null })
+  assert.match(JSON.stringify(settled[0].content), /Background task slow \(b2aee364b\): completed, exit code 0/)
+  assert.match(JSON.stringify(settled[0]._meta.terminal_output), /final line/)
+  assert.equal(
+    chunkTexts(conn).some(text => text.includes('<background-task-notification>')),
+    false
+  )
+
+  // Duplicate delivery must not append again.
+  proc.emit(
+    backgroundCustom([
+      { taskId: 'b2aee364b', taskName: 'slow', status: 'completed', exitCode: 0, summaryTail: 'final line' }
+    ])
+  )
+  await tick()
+  assert.equal(toolCardUpdates(conn, 't1').filter(u => u.status === 'completed').length, 1)
+
+  proc.emit({ type: 'agent_settled' })
+  assert.equal(await turn, 'end_turn')
+})
+
+test('PiAcpSession: an idle background completion updates the original card without chat XML', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  const session = newSession(conn, proc)
+  const turn = session.prompt('go')
+  proc.emit({ type: 'agent_start' })
+  proc.emit({
+    type: 'tool_execution_start',
+    toolCallId: 't1',
+    toolName: 'bash',
+    args: { command: 'sleep 1', run_in_background: true }
+  })
+  proc.emit({ type: 'tool_execution_end', toolCallId: 't1', isError: false, result: backgroundLaunchResult() })
+  proc.emit({ type: 'agent_settled' })
+  assert.equal(await turn, 'end_turn')
+
+  proc.emit(
+    backgroundCustom([{ taskId: 'b2aee364b', taskName: 'demo', status: 'failed', exitCode: 7, error: 'boom & bad' }])
+  )
+  await tick()
+
+  const settled = toolCardUpdates(conn, 't1').filter(u => u.status === 'failed')
+  assert.equal(settled.length, 1)
+  assert.deepEqual(settled[0]._meta.terminal_exit, { terminal_id: 't1', exit_code: 7, signal: null })
+  assert.match(JSON.stringify(settled[0].content), /failed, exit code 7/)
+  assert.match(JSON.stringify(settled[0].content), /boom & bad/)
+  assert.equal(
+    chunkTexts(conn).some(text => text.includes('<background-task-notification>')),
+    false
+  )
+})
+
+test('PiAcpSession: cancelled background task keeps its real status and never guesses an exit code', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+  proc.emit({
+    type: 'tool_execution_start',
+    toolCallId: 't1',
+    toolName: 'bash',
+    args: { command: 'sleep 99', run_in_background: true }
+  })
+  proc.emit({ type: 'tool_execution_end', toolCallId: 't1', isError: false, result: backgroundLaunchResult() })
+  proc.emit(backgroundCustom([{ taskId: 'b2aee364b', taskName: 'demo', status: 'cancelled' }]))
+  await tick()
+
+  const final = toolCardUpdates(conn, 't1').at(-1)
+  assert.equal(final.status, 'failed')
+  assert.match(JSON.stringify(final.content), /cancelled/)
+  assert.equal(Object.hasOwn(final._meta.terminal_exit, 'exit_code'), false)
+})
+
+test('PiAcpSession: a fast background task stashed before launch receipt settles the same card', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+  proc.emit({
+    type: 'tool_execution_start',
+    toolCallId: 't1',
+    toolName: 'bash',
+    args: { command: 'true', run_in_background: true }
+  })
+  proc.emit(backgroundCustom([{ taskId: 'b2aee364b', taskName: 'fast', status: 'completed', exitCode: 0 }]))
+  await tick()
+  assert.equal(
+    toolCardUpdates(conn, 't1').some(u => u.status === 'completed'),
+    false
+  )
+
+  proc.emit({ type: 'tool_execution_end', toolCallId: 't1', isError: false, result: backgroundLaunchResult() })
+  await tick()
+  const final = toolCardUpdates(conn, 't1').at(-1)
+  assert.equal(final.status, 'completed')
+  assert.deepEqual(final._meta.terminal_exit, { terminal_id: 't1', exit_code: 0, signal: null })
+  assert.equal(chunkTexts(conn).length, 0)
+})
+
+test('PiAcpSession: batched background notifications settle every task, not only the snapshot task', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+  for (const [id, taskId] of [
+    ['t1', 'b2aee364b'],
+    ['t2', 'b33334444']
+  ] as const) {
+    proc.emit({
+      type: 'tool_execution_start',
+      toolCallId: id,
+      toolName: 'bash',
+      args: { command: 'cmd', run_in_background: true }
+    })
+    proc.emit({ type: 'tool_execution_end', toolCallId: id, isError: false, result: backgroundLaunchResult(taskId) })
+  }
+  proc.emit(
+    backgroundCustom(
+      [
+        { taskId: 'b2aee364b', taskName: 'one', status: 'completed', exitCode: 0 },
+        { taskId: 'b33334444', taskName: 'two', status: 'failed', exitCode: 2, error: 'second failed' }
+      ],
+      { details: { id: 'b2aee364b', status: 'completed', exitCode: 0 } }
+    )
+  )
+  await tick()
+
+  assert.equal(toolCardUpdates(conn, 't1').at(-1).status, 'completed')
+  assert.equal(toolCardUpdates(conn, 't2').at(-1).status, 'failed')
+  assert.match(JSON.stringify(toolCardUpdates(conn, 't2').at(-1).content), /second failed/)
+})
+
+test('PiAcpSession: unmatched and malformed background notifications stay readable and hide XML', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit(backgroundCustom([{ taskId: 'b99999999', taskName: 'orphan', status: 'failed', exitCode: 3 }]))
+  await tick()
+  const text = chunkTexts(conn).join('')
+  assert.match(text, /Background task orphan \(b99999999\): failed, exit code 3/)
+  assert.equal(text.includes('<background-task-notification>'), false)
+  assert.equal(
+    conn.updates.some(({ update }) => (update as any).toolCallId === 'b99999999'),
+    false,
+    'never updates an unknown toolCallId'
+  )
+
+  const before = chunkTexts(conn).length
+  proc.emit({
+    type: 'message_end',
+    message: {
+      role: 'custom',
+      customType: 'background-task-notification',
+      content: '<broken>' + '<background-task-notification><task-id>bad</task-id></background-task-notification>',
+      display: true
+    }
+  })
+  await tick()
+  assert.equal(chunkTexts(conn).length, before)
+  assert.equal(chunkTexts(conn).join('').includes('<background-task-notification>'), false)
+})
+
+test('PiAcpSession: foreground bash whose output resembles a receipt is unchanged', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+  proc.emit({
+    type: 'tool_execution_start',
+    toolCallId: 't-fg',
+    toolName: 'bash',
+    args: { command: 'echo receipt' }
+  })
+  proc.emit({
+    type: 'tool_execution_end',
+    toolCallId: 't-fg',
+    isError: false,
+    result: backgroundLaunchResult('b2aee364b', 'fake')
+  })
+  await tick()
+  const foreground = toolCardUpdates(conn, 't-fg')
+  assert.equal(foreground.at(-1).status, 'completed')
+  assert.deepEqual(foreground.at(-1)._meta.terminal_exit, { terminal_id: 't-fg', exit_code: 0, signal: null })
+  const before = toolCardUpdates(conn, 't-fg').length
+
+  proc.emit(backgroundCustom([{ taskId: 'b2aee364b', taskName: 'fake', status: 'cancelled' }]))
+  await tick()
+  assert.equal(toolCardUpdates(conn, 't-fg').length, before)
+  assert.match(chunkTexts(conn).join(''), /Background task fake \(b2aee364b\): cancelled/)
+})
+
+test('PiAcpSession: settle clears an unfinished background launch before an idle notification arrives', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+  proc.emit({
+    type: 'tool_execution_start',
+    toolCallId: 't-aborted',
+    toolName: 'bash',
+    args: { command: 'sleep 999', run_in_background: true }
+  })
+  // The call never returns a launch receipt; settling closes it as failed.
+  proc.emit({ type: 'agent_settled' })
+  await tick()
+  assert.equal(toolCardUpdates(conn, 't-aborted').at(-1).status, 'failed')
+
+  proc.emit(backgroundCustom([{ taskId: 'b2aee364b', taskName: 'idle', status: 'completed', exitCode: 0 }]))
+  await tick()
+  assert.match(chunkTexts(conn).join(''), /Background task idle \(b2aee364b\): completed, exit code 0/)
+})
+
+test('PiAcpSession: a notification with overflowing numeric XML references stays safe and readable', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+  const content = [
+    '<background-task-notification>',
+    '  <task-id>b2aee364b</task-id>',
+    '  <task-name>overflow</task-name>',
+    '  <status>completed</status>',
+    '  <summary-tail>dec &#99999999; hex &#x110000; surrogate &#xD800;</summary-tail>',
+    '</background-task-notification>'
+  ].join('\n')
+  proc.emit({
+    type: 'message_end',
+    message: { role: 'custom', customType: 'background-task-notification', display: true, content }
+  })
+  await tick()
+  const text = chunkTexts(conn).join('')
+  assert.match(text, /Background task overflow \(b2aee364b\): completed/)
+  assert.match(text, /&#99999999;/)
+  assert.equal(text.includes('<background-task-notification>'), false)
+})
+
+class ExitProc extends FakePiRpcProcess {
+  exitHandler: ((error: Error) => void) | undefined
+
+  onExit(handler: (error: Error) => void): () => void {
+    this.exitHandler = handler
+    return () => {
+      this.exitHandler = undefined
+    }
+  }
+}
+
+test('PiAcpSession: pi exit closes a running background bash card with a terminal exit', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new ExitProc()
+  const session = newSession(conn, proc)
+  proc.emit({
+    type: 'tool_execution_start',
+    toolCallId: 't1',
+    toolName: 'bash',
+    args: { command: 'sleep 5', run_in_background: true }
+  })
+  proc.emit({
+    type: 'tool_execution_end',
+    toolCallId: 't1',
+    isError: false,
+    result: backgroundLaunchResult('b2aee364b', 'slow')
+  })
+  await tick()
+
+  proc.exitHandler?.(new Error('pi crashed'))
+  await tick()
+
+  const final = toolCardUpdates(conn, 't1').at(-1)
+  assert.equal(final.status, 'failed')
+  assert.match(JSON.stringify(final.content), /未记录任务结果/)
+  assert.deepEqual(final._meta.terminal_exit, { terminal_id: 't1', signal: null })
+  session.dispose()
+})
+
+test('PiAcpSession: card update versions stop tracking after announce and clear the map', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  const session = new PiAcpSession({
+    sessionId: 's1',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn),
+    announced: false
+  })
+  const versions = (session as any).latestCardUpdateVersion as Map<string, number>
+  ;(session as any).emit({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 't1',
+    content: [{ type: 'content', content: { type: 'text', text: 'held' } }]
+  })
+  assert.equal(versions.size, 1)
+
+  session.announce()
+  assert.equal(versions.size, 0)
+  ;(session as any).emit({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 't1',
+    content: [{ type: 'content', content: { type: 'text', text: 'after' } }]
+  })
+  assert.equal(versions.size, 0)
+  await tick()
+  session.dispose()
 })

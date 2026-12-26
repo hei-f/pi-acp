@@ -1,10 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import {
   appendFileSync,
   chmodSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   unlinkSync,
@@ -30,8 +32,44 @@ import {
   safeSingleLineLabel,
   stripRedactedText
 } from '../../src/acp/subagent-transcript.js'
+import { looksLikeRevivalPrompt, parseRevivalPrompt, revivalFollowUpMatches } from '../../src/acp/subagent-revival.js'
+import { buildRevivalPrompt } from '../helpers/subagent-messages.js'
+import {
+  MAX_EDIT_DIFF_BYTES,
+  MAX_EDIT_PATCH_BYTES,
+  MAX_EDIT_PATCH_HUNKS,
+  MAX_EDIT_PATCH_LINES,
+  MAX_WRITE_PREVIEW_CHARS
+} from '../../src/acp/subagent-tool-presentation.js'
+import { MAX_WRITE_EVIDENCE_BYTES, WRITE_EVIDENCE_ENTRY_TYPE } from '../../src/acp/subagent-write-evidence.js'
 
 const jsonl = (...entries: unknown[]) => entries.map(entry => JSON.stringify(entry) + '\n').join('')
+
+const editCallMessage = (id: string, path: unknown, args: Record<string, unknown> = {}) => ({
+  role: 'assistant',
+  content: [
+    {
+      type: 'toolCall',
+      id,
+      name: 'edit',
+      arguments: {
+        path,
+        edits: [{ oldText: 'request old', newText: 'request new' }],
+        ...args
+      }
+    }
+  ]
+})
+
+const editResultMessage = (id: string, details?: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+  role: 'toolResult',
+  toolCallId: id,
+  toolName: 'edit',
+  isError: false,
+  content: [{ type: 'text', text: 'Successfully replaced 1 block(s) in src/a.ts.' }],
+  ...(details !== undefined ? { details } : {}),
+  ...extra
+})
 const FORK_TASK_PREAMBLE =
   'You are a delegated subagent running from a fork of the parent session. ' +
   'Treat the inherited conversation as reference-only context, not a live thread to continue. ' +
@@ -378,6 +416,258 @@ test('subagent-transcript: ChildTranscript translates tool results, synthetic ca
   for (const secret of ['"redacted"', '"hidden"', '"display"', '"ok"', 'DEEP_SECRET']) {
     assert.equal(serialized.includes(secret), false, secret)
   }
+})
+
+test('subagent-transcript: read results use safe language fences for code paths and keep plain text otherwise', () => {
+  const transcript = new ChildTranscript()
+  const call = transcript.translate(
+    {
+      role: 'assistant',
+      content: [
+        { type: 'toolCall', id: 'read-code', name: 'read', arguments: { path: 'src/a.ts', offset: 5 } },
+        { type: 'toolCall', id: 'read-txt', name: 'read', arguments: { path: 'notes.txt' } },
+        { type: 'toolCall', id: 'read-fail', name: 'read', arguments: { path: 'src/b.ts' } },
+        { type: 'toolCall', id: 'read-fence', name: 'read', arguments: { path: 'docs/readme.md' } }
+      ]
+    },
+    '/work'
+  ) as any[]
+  assert.deepEqual(call[0].locations, [{ path: '/work/src/a.ts', line: 5 }])
+  assert.deepEqual(call[0].rawInput, { path: 'src/a.ts', offset: 5 })
+
+  const codeResult = transcript.translate(
+    {
+      role: 'toolResult',
+      toolCallId: 'read-code',
+      toolName: 'read',
+      content: [
+        {
+          type: 'text',
+          text: '  const a = 1\n\tif (a) {\n    return a\n  }\n\n[Showing lines 5-8 of 20. Use offset=9 to continue.]'
+        }
+      ]
+    },
+    '/work'
+  )[0] as any
+  assert.equal(codeResult.sessionUpdate, 'tool_call_update')
+  assert.equal(codeResult.status, 'completed')
+  assert.equal(
+    codeResult.content[0].content.text,
+    '```typescript\n  const a = 1\n\tif (a) {\n    return a\n  }\n\n[Showing lines 5-8 of 20. Use offset=9 to continue.]\n```'
+  )
+
+  const textResult = transcript.translate(
+    { role: 'toolResult', toolCallId: 'read-txt', toolName: 'read', content: [{ type: 'text', text: 'plain notes' }] },
+    '/work'
+  )[0] as any
+  assert.equal(textResult.content[0].content.text, 'plain notes')
+
+  const failedResult = transcript.translate(
+    {
+      role: 'toolResult',
+      toolCallId: 'read-fail',
+      toolName: 'read',
+      isError: true,
+      content: [{ type: 'text', text: 'ENOENT: missing' }]
+    },
+    '/work'
+  )[0] as any
+  assert.equal(failedResult.status, 'failed')
+  assert.equal(failedResult.content[0].content.text, 'ENOENT: missing')
+
+  const conflictResult = transcript.translate(
+    {
+      role: 'toolResult',
+      toolCallId: 'read-fence',
+      toolName: 'read',
+      content: [{ type: 'text', text: '```js\nconst x = 1\n```' }]
+    },
+    '/work'
+  )[0] as any
+  assert.equal(conflictResult.content[0].content.text, '````markdown\n```js\nconst x = 1\n```\n````')
+})
+
+test('subagent-transcript: successful write results preview redacted written content, not a diff', () => {
+  const transcript = new ChildTranscript()
+  const [call] = transcript.translate(
+    {
+      role: 'assistant',
+      content: [
+        {
+          type: 'toolCall',
+          id: 'write-1',
+          name: 'write',
+          arguments: { path: 'src/out.ts', content: 'export const x = "keep [redacted] tail"\n' }
+        }
+      ]
+    },
+    '/work'
+  ) as any[]
+  assert.equal(call.kind, 'edit')
+  assert.equal(call.rawInput.content, 'export const x = "keep  tail"\n')
+
+  const result = transcript.translate(
+    {
+      role: 'toolResult',
+      toolCallId: 'write-1',
+      toolName: 'write',
+      content: [{ type: 'text', text: 'Successfully wrote to src/out.ts' }]
+    },
+    '/work'
+  )[0] as any
+  assert.equal(result.sessionUpdate, 'tool_call_update')
+  assert.equal(result.status, 'completed')
+  assert.equal(
+    result.content[0].content.text,
+    'Successfully wrote to src/out.ts\n\nWritten content (not a diff): src/out.ts\n\n```typescript\nexport const x = "keep  tail"\n```'
+  )
+  assert.equal(JSON.stringify(result).includes('[redacted]'), false)
+  assert.equal(result.content[0].content.text.includes('diff\n'), false)
+})
+
+test('subagent-transcript: failed or incomplete write results do not preview call content', () => {
+  const transcript = new ChildTranscript()
+  transcript.translate(
+    {
+      role: 'assistant',
+      content: [
+        {
+          type: 'toolCall',
+          id: 'write-fail',
+          name: 'write',
+          arguments: { path: 'a.ts', content: 'SECRET_WRITE_BODY' }
+        },
+        { type: 'toolCall', id: 'write-missing', name: 'write', arguments: { path: 'b.ts' } },
+        {
+          type: 'toolCall',
+          id: 'write-hidden',
+          name: 'write',
+          arguments: { path: 'c.ts', content: 'SECRET_HIDDEN', hidden: true }
+        }
+      ]
+    },
+    '/work'
+  )
+  const failed = transcript.translate(
+    {
+      role: 'toolResult',
+      toolCallId: 'write-fail',
+      toolName: 'write',
+      isError: true,
+      content: [{ type: 'text', text: 'EACCES: denied' }]
+    },
+    '/work'
+  )[0] as any
+  assert.equal(failed.status, 'failed')
+  assert.equal(failed.content[0].content.text, 'EACCES: denied')
+  assert.equal(JSON.stringify(failed).includes('SECRET_WRITE_BODY'), false)
+
+  const missing = transcript.translate(
+    {
+      role: 'toolResult',
+      toolCallId: 'write-missing',
+      toolName: 'write',
+      content: [{ type: 'text', text: 'Successfully wrote to b.ts' }],
+      details: { content: 'SECRET_DETAIL' }
+    },
+    '/work'
+  )[0] as any
+  assert.equal(missing.content[0].content.text, 'Successfully wrote to b.ts')
+  assert.equal(JSON.stringify(missing).includes('SECRET_DETAIL'), false)
+
+  const hidden = transcript.translate(
+    {
+      role: 'toolResult',
+      toolCallId: 'write-hidden',
+      toolName: 'write',
+      content: [{ type: 'text', text: 'Successfully wrote to c.ts' }]
+    },
+    '/work'
+  )[0] as any
+  assert.equal(hidden.content[0].content.text, 'Successfully wrote to c.ts')
+  assert.equal(JSON.stringify(hidden).includes('SECRET_HIDDEN'), false)
+})
+
+test('subagent-transcript: write previews escape markdown fences and bound Unicode content', () => {
+  const conflict = new ChildTranscript()
+  conflict.translate(
+    {
+      role: 'assistant',
+      content: [
+        { type: 'toolCall', id: 'write-fence', name: 'write', arguments: { path: 'a.txt', content: '```\nbody\n```' } }
+      ]
+    },
+    '/work'
+  )
+  const fenced = conflict.translate(
+    { role: 'toolResult', toolCallId: 'write-fence', toolName: 'write', content: [{ type: 'text', text: 'ok' }] },
+    '/work'
+  )[0] as any
+  assert.equal(
+    fenced.content[0].content.text,
+    'ok\n\nWritten content (not a diff): a.txt\n\n````\n```\nbody\n```\n````'
+  )
+
+  const unicode = new ChildTranscript()
+  const body = '😀'.repeat(MAX_WRITE_PREVIEW_CHARS) + 'TAIL_SECRET'
+  unicode.translate(
+    {
+      role: 'assistant',
+      content: [{ type: 'toolCall', id: 'write-large', name: 'write', arguments: { path: 'big.js', content: body } }]
+    },
+    '/work'
+  )
+  const pendingInputs = (unicode as any).toolInputs as Map<string, any>
+  assert.equal(pendingInputs.size, 1)
+  const storedPreview = pendingInputs.get('write-large')?.preview
+  assert.equal(storedPreview.content, '😀'.repeat(MAX_WRITE_PREVIEW_CHARS))
+  assert.equal(storedPreview.truncated, true)
+  const bounded = unicode.translate(
+    { role: 'toolResult', toolCallId: 'write-large', toolName: 'write', content: [{ type: 'text', text: 'ok' }] },
+    '/work'
+  )[0] as any
+  const text = bounded.content[0].content.text as string
+  assert.equal(text.includes('TAIL_SECRET'), false)
+  assert.equal(text.includes('\ud83d\ud83d'), false)
+  assert.match(text, /preview truncated at 12000 characters/)
+  assert.equal(text.includes(`\`\`\`javascript\n${'😀'.repeat(MAX_WRITE_PREVIEW_CHARS)}\n\`\`\``), true)
+  assert.equal((unicode as any).toolInputs.size, 0)
+  assert.equal((unicode as any).toolNames.size, 0)
+})
+
+test('subagent-transcript: ChildTranscript stores only minimal read/write input until the tool result', () => {
+  const transcript = new ChildTranscript()
+  transcript.translate(
+    {
+      role: 'assistant',
+      content: [
+        { type: 'toolCall', id: 'read-min', name: 'read', arguments: { path: 'src/a.ts', extra: 'SECRET_EXTRA' } },
+        { type: 'toolCall', id: 'write-min', name: 'write', arguments: { path: 'src/b.ts', content: 'ok' } }
+      ]
+    },
+    '/work'
+  )
+  const inputs = (transcript as any).toolInputs as Map<string, any>
+  assert.equal(inputs.size, 2)
+  assert.deepEqual(inputs.get('read-min'), { kind: 'read', path: 'src/a.ts' })
+  assert.deepEqual(inputs.get('write-min'), {
+    kind: 'write',
+    preview: { path: 'src/b.ts', content: 'ok', truncated: false }
+  })
+  assert.equal(JSON.stringify([...inputs.values()]).includes('SECRET_EXTRA'), false)
+  transcript.translate(
+    {
+      role: 'toolResult',
+      toolCallId: 'read-min',
+      toolName: 'read',
+      content: [{ type: 'text', text: 'const x = 1' }]
+    },
+    '/work'
+  )
+  assert.equal(inputs.has('read-min'), false)
+  assert.equal(inputs.has('write-min'), true)
+  transcript.translate({ role: 'toolResult', toolCallId: 'write-min', toolName: 'write', content: [] }, '/work')
+  assert.equal(inputs.size, 0)
 })
 
 test('subagent-transcript: ChildTranscript strips the default fork task preamble', () => {
@@ -906,4 +1196,1558 @@ test('pi-tools: path, location and kind helpers cover read and write tool inputs
   assert.equal(toToolKind('edit'), 'edit')
   assert.equal(toToolKind('bash'), 'execute')
   assert.equal(toToolKind('subagent'), 'other')
+})
+
+test('subagent-transcript: successful edit results convert real Pi patch hunks into native diffs', () => {
+  const transcript = new ChildTranscript()
+  transcript.translate(
+    editCallMessage('edit-1', 'src/a.ts', {
+      edits: [{ oldText: 'SECRET_REQUEST_OLD', newText: 'SECRET_REQUEST_NEW' }]
+    }),
+    '/work'
+  )
+  const inputs = (transcript as any).toolInputs as Map<string, any>
+  assert.deepEqual(inputs.get('edit-1'), { kind: 'edit', path: '/work/src/a.ts' })
+  assert.equal(JSON.stringify([...inputs.values()]).includes('SECRET_REQUEST'), false)
+
+  // Shape produced by Pi edit's generateEditDiff for a single-hunk edit.
+  const updates = transcript.translate(
+    editResultMessage('edit-1', {
+      diff: ' 1 one\n-2 two\n+2 TWO\n 3 three',
+      patch: '--- src/a.ts\n+++ src/a.ts\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n',
+      firstChangedLine: 2
+    }),
+    '/work'
+  ) as any[]
+  assert.equal(updates.length, 1)
+  assert.equal(updates[0].sessionUpdate, 'tool_call_update')
+  assert.equal(updates[0].status, 'completed')
+  assert.deepEqual(updates[0].content, [
+    {
+      type: 'diff',
+      path: '/work/src/a.ts',
+      oldText: 'one\ntwo\nthree\n',
+      newText: 'one\nTWO\nthree\n'
+    }
+  ])
+  assert.equal('rawOutput' in updates[0], false)
+  assert.equal((transcript as any).toolInputs.size, 0)
+
+  const multi = new ChildTranscript()
+  multi.translate(editCallMessage('edit-2', 'src/a.ts'), '/work')
+  const multiPatch =
+    '--- src/a.ts\n+++ src/a.ts\n' +
+    '@@ -1,5 +1,5 @@\n-line1\n+LINE1\n line2\n line3\n line4\n line5\n' +
+    '@@ -16,5 +16,5 @@\n line16\n line17\n line18\n line19\n-line20\n+LINE20\n'
+  const multiUpdates = multi.translate(editResultMessage('edit-2', { patch: multiPatch }), '/work') as any[]
+  assert.equal(multiUpdates.length, 1)
+  assert.deepEqual(multiUpdates[0].content, [
+    {
+      type: 'diff',
+      path: '/work/src/a.ts',
+      oldText: 'line1\nline2\nline3\nline4\nline5\n',
+      newText: 'LINE1\nline2\nline3\nline4\nline5\n'
+    },
+    {
+      type: 'diff',
+      path: '/work/src/a.ts',
+      oldText: 'line16\nline17\nline18\nline19\nline20\n',
+      newText: 'line16\nline17\nline18\nline19\nLINE20\n'
+    }
+  ])
+})
+
+test('subagent-transcript: edit patch parsing preserves EOF newlines, zero sides and empty context lines', () => {
+  const scenarios: Array<{ name: string; patch: string; oldText: string; newText: string }> = [
+    {
+      name: 'add EOF newline',
+      patch: '--- src/a.ts\n+++ src/a.ts\n@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+b\n',
+      oldText: 'a\nb',
+      newText: 'a\nb\n'
+    },
+    {
+      name: 'remove EOF newline',
+      patch: '--- src/a.ts\n+++ src/a.ts\n@@ -1,2 +1,2 @@\n a\n-b\n+b\n\\ No newline at end of file\n',
+      oldText: 'a\nb\n',
+      newText: 'a\nb'
+    },
+    {
+      name: 'both sides lack EOF newline',
+      patch:
+        '--- src/a.ts\n+++ src/a.ts\n@@ -1,1 +1,1 @@\n-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file\n',
+      oldText: 'a',
+      newText: 'b'
+    },
+    {
+      name: 'context line lacks EOF newline',
+      patch: '--- src/a.ts\n+++ src/a.ts\n@@ -1,3 +1,3 @@\n a\n-b\n+c\n d\n\\ No newline at end of file\n',
+      oldText: 'a\nb\nd',
+      newText: 'a\nc\nd'
+    },
+    {
+      name: 'pure insertion uses empty old text',
+      patch: '--- src/a.ts\n+++ src/a.ts\n@@ -0,0 +1,2 @@\n+a\n+b\n',
+      oldText: '',
+      newText: 'a\nb\n'
+    },
+    {
+      name: 'pure deletion uses empty new text',
+      patch: '--- src/a.ts\n+++ src/a.ts\n@@ -1,2 +0,0 @@\n-a\n-b\n',
+      oldText: 'a\nb\n',
+      newText: ''
+    },
+    {
+      name: 'empty context line stays blank',
+      patch: '--- src/a.ts\n+++ src/a.ts\n@@ -1,3 +1,3 @@\n head\n \n-mid\n+MID\n',
+      oldText: 'head\n\nmid\n',
+      newText: 'head\n\nMID\n'
+    }
+  ]
+  for (const scenario of scenarios) {
+    const transcript = new ChildTranscript()
+    transcript.translate(editCallMessage('edit-hunk', 'src/a.ts'), '/work')
+    const updates = transcript.translate(editResultMessage('edit-hunk', { patch: scenario.patch }), '/work') as any[]
+    assert.equal(updates[0]?.status, 'completed', scenario.name)
+    assert.deepEqual(
+      updates[0]?.content,
+      [{ type: 'diff', path: '/work/src/a.ts', oldText: scenario.oldText, newText: scenario.newText }],
+      scenario.name
+    )
+  }
+})
+
+test('subagent-transcript: edit diffs use actual fuzzy patch lines instead of requested args', () => {
+  const transcript = new ChildTranscript()
+  transcript.translate(
+    editCallMessage('edit-fuzzy', 'fuzzy.txt', {
+      edits: [{ oldText: 'FULLWIDTH: ABC123', newText: 'FULLWIDTH: ascii replacement' }]
+    }),
+    '/work'
+  )
+  // Real Pi generateEditDiff output for a fuzzy-matched edit.
+  const updates = transcript.translate(
+    editResultMessage('edit-fuzzy', {
+      patch: '--- fuzzy.txt\n+++ fuzzy.txt\n@@ -1,1 +1,1 @@\n-FULLWIDTH: ＡＢＣ１２３\n+FULLWIDTH: ascii replacement\n'
+    }),
+    '/work'
+  ) as any[]
+  assert.deepEqual(updates[0].content, [
+    {
+      type: 'diff',
+      path: '/work/fuzzy.txt',
+      oldText: 'FULLWIDTH: ＡＢＣ１２３\n',
+      newText: 'FULLWIDTH: ascii replacement\n'
+    }
+  ])
+
+  const spaced = new ChildTranscript()
+  spaced.translate(
+    editCallMessage('edit-space', 'src/a.ts', {
+      edits: [{ oldText: 'line one\nline two', newText: 'line one\nLINE TWO' }]
+    }),
+    '/work'
+  )
+  const spacedPatch = '--- src/a.ts\n+++ src/a.ts\n@@ -1,2 +1,2 @@\n-line one   \n-line two\n+line one\n+LINE TWO\n'
+  const spacedUpdates = spaced.translate(editResultMessage('edit-space', { patch: spacedPatch }), '/work') as any[]
+  assert.deepEqual(spacedUpdates[0].content, [
+    {
+      type: 'diff',
+      path: '/work/src/a.ts',
+      oldText: 'line one   \nline two\n',
+      newText: 'line one\nLINE TWO\n'
+    }
+  ])
+})
+
+test('subagent-transcript: edit patch paths cross-check the call path without reading disk', () => {
+  const cwd = '/nonexistent/pi-acp-work'
+  const accepted: Array<{ callPath: string; headerOld: string; headerNew: string; expectedPath: string }> = [
+    {
+      callPath: 'src/a.ts',
+      headerOld: `${cwd}/src/a.ts`,
+      headerNew: `${cwd}/src/a.ts`,
+      expectedPath: `${cwd}/src/a.ts`
+    },
+    {
+      callPath: `${cwd}/src/a.ts`,
+      headerOld: 'src/a.ts',
+      headerNew: 'src/a.ts',
+      expectedPath: `${cwd}/src/a.ts`
+    },
+    {
+      callPath: './src/a.ts',
+      headerOld: 'src/./a.ts',
+      headerNew: 'src/a.ts',
+      expectedPath: `${cwd}/src/a.ts`
+    },
+    {
+      callPath: 'dir/a b.ts',
+      headerOld: 'dir/a b.ts',
+      headerNew: 'dir/a b.ts',
+      expectedPath: `${cwd}/dir/a b.ts`
+    }
+  ]
+  for (const scenario of accepted) {
+    const transcript = new ChildTranscript()
+    transcript.translate(editCallMessage('edit-path', scenario.callPath), cwd)
+    const patch = `--- ${scenario.headerOld}\n+++ ${scenario.headerNew}\n@@ -1,1 +1,1 @@\n-a\n+b\n`
+    const updates = transcript.translate(editResultMessage('edit-path', { patch }), cwd) as any[]
+    assert.deepEqual(
+      updates[0].content,
+      [{ type: 'diff', path: scenario.expectedPath, oldText: 'a\n', newText: 'b\n' }],
+      JSON.stringify(scenario)
+    )
+  }
+
+  const rejected: Array<{ callPath: unknown; patch: string }> = [
+    {
+      callPath: 'src/a.ts',
+      patch: '--- src/b.ts\n+++ src/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n'
+    },
+    {
+      callPath: 'src/a.ts',
+      patch: '--- src/a.ts\n+++ src/b.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n'
+    },
+    {
+      callPath: "dir/Capture d'écran.txt",
+      patch: '--- dir/Capture d’écran.txt\n+++ dir/Capture d’écran.txt\n@@ -1,1 +1,1 @@\n-a\n+b\n'
+    },
+    { callPath: '', patch: '--- src/a.ts\n+++ src/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n' },
+    { callPath: '   ', patch: '--- src/a.ts\n+++ src/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n' },
+    { callPath: '~/src/a.ts', patch: '--- ~/src/a.ts\n+++ ~/src/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n' },
+    { callPath: '~user/a.ts', patch: '--- ~user/a.ts\n+++ ~user/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n' },
+    { callPath: 'src/a\u0001.ts', patch: '--- src/a\u0001.ts\n+++ src/a\u0001.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n' },
+    { callPath: 'src/a\n.ts', patch: '--- src/a\n.ts\n+++ src/a\n.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n' },
+    { callPath: 'file:///tmp/a.ts', patch: '--- file:///tmp/a.ts\n+++ file:///tmp/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n' },
+    {
+      callPath: 'https://example.test/a.ts',
+      patch: '--- https://example.test/a.ts\n+++ https://example.test/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n'
+    },
+    {
+      callPath: 'src\\a.ts',
+      patch: '--- src\\a.ts\n+++ src\\a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n'
+    },
+    {
+      callPath: '//server/share/a.ts',
+      patch: '--- //server/share/a.ts\n+++ //server/share/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n'
+    }
+  ]
+  for (const scenario of rejected) {
+    const transcript = new ChildTranscript()
+    transcript.translate(editCallMessage('edit-bad-path', scenario.callPath), cwd)
+    const updates = transcript.translate(editResultMessage('edit-bad-path', { patch: scenario.patch }), cwd) as any[]
+    assert.equal(
+      updates[0].content?.some((item: any) => item.type === 'diff'),
+      false,
+      JSON.stringify(scenario)
+    )
+  }
+})
+
+test('subagent-transcript: edit patch fallback keeps existing text behavior for missing, failed or malformed data', () => {
+  const validPatch = '--- src/a.ts\n+++ src/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n'
+  const fallbackScenarios: Array<{
+    name: string
+    details?: Record<string, unknown>
+    extra?: Record<string, unknown>
+    expectedStatus: string
+    expectedText: string
+  }> = [
+    {
+      name: 'only details.diff',
+      details: { diff: '[redacted] --- a\n+++ b\n' },
+      expectedStatus: 'completed',
+      expectedText: ' --- a\n+++ b\n'
+    },
+    {
+      name: 'missing patch and no diff',
+      details: { firstChangedLine: 1 },
+      extra: { content: [{ type: 'text', text: 'fallback content' }] },
+      expectedStatus: 'completed',
+      expectedText: 'fallback content'
+    },
+    {
+      name: 'non-string patch',
+      details: { patch: 42, diff: 'details diff' },
+      expectedStatus: 'completed',
+      expectedText: 'details diff'
+    },
+    {
+      name: 'failed edit',
+      details: { patch: validPatch, diff: 'failed details diff' },
+      extra: { isError: true },
+      expectedStatus: 'failed',
+      expectedText: 'failed details diff'
+    },
+    {
+      name: 'missing new header',
+      details: { patch: '--- src/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n' },
+      extra: { content: [{ type: 'text', text: 'fallback' }] },
+      expectedStatus: 'completed',
+      expectedText: 'fallback'
+    },
+    {
+      name: 'extra file header',
+      details: {
+        patch: '--- src/a.ts\n+++ src/a.ts\n--- other.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n'
+      },
+      extra: { content: [{ type: 'text', text: 'fallback' }] },
+      expectedStatus: 'completed',
+      expectedText: 'fallback'
+    },
+    {
+      name: 'malformed hunk header',
+      details: { patch: '--- src/a.ts\n+++ src/a.ts\n@@ -1 +1 @@\n-a\n+b\n' },
+      extra: { content: [{ type: 'text', text: 'fallback' }] },
+      expectedStatus: 'completed',
+      expectedText: 'fallback'
+    },
+    {
+      name: 'old count mismatch',
+      details: { patch: '--- src/a.ts\n+++ src/a.ts\n@@ -1,2 +1,1 @@\n-a\n+b\n' },
+      extra: { content: [{ type: 'text', text: 'fallback' }] },
+      expectedStatus: 'completed',
+      expectedText: 'fallback'
+    },
+    {
+      name: 'new count mismatch',
+      details: { patch: '--- src/a.ts\n+++ src/a.ts\n@@ -1,1 +1,2 @@\n-a\n+b\n' },
+      extra: { content: [{ type: 'text', text: 'fallback' }] },
+      expectedStatus: 'completed',
+      expectedText: 'fallback'
+    },
+    {
+      name: 'missing trailing newline',
+      details: { patch: '--- src/a.ts\n+++ src/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b' },
+      extra: { content: [{ type: 'text', text: 'fallback' }] },
+      expectedStatus: 'completed',
+      expectedText: 'fallback'
+    },
+    {
+      name: 'truncated body',
+      details: { patch: '--- src/a.ts\n+++ src/a.ts\n@@ -1,2 +1,2 @@\n a\n' },
+      extra: { content: [{ type: 'text', text: 'fallback' }] },
+      expectedStatus: 'completed',
+      expectedText: 'fallback'
+    },
+    {
+      name: 'unknown line prefix',
+      details: { patch: '--- src/a.ts\n+++ src/a.ts\n@@ -1,1 +1,1 @@\n?bad\n' },
+      extra: { content: [{ type: 'text', text: 'fallback' }] },
+      expectedStatus: 'completed',
+      expectedText: 'fallback'
+    },
+    {
+      name: 'orphan newline marker',
+      details: {
+        patch: '--- src/a.ts\n+++ src/a.ts\n@@ -1,1 +1,1 @@\n\\ No newline at end of file\n-a\n+b\n'
+      },
+      extra: { content: [{ type: 'text', text: 'fallback' }] },
+      expectedStatus: 'completed',
+      expectedText: 'fallback'
+    },
+    {
+      name: 'invalid newline marker',
+      details: { patch: '--- src/a.ts\n+++ src/a.ts\n@@ -1,1 +1,1 @@\n-a\n\\ No newline\n+b\n' },
+      extra: { content: [{ type: 'text', text: 'fallback' }] },
+      expectedStatus: 'completed',
+      expectedText: 'fallback'
+    },
+    {
+      name: 'newline marker before remaining old lines',
+      details: {
+        patch: '--- src/a.ts\n+++ src/a.ts\n@@ -1,2 +1,1 @@\n-a\n\\ No newline at end of file\n-b\n'
+      },
+      extra: { content: [{ type: 'text', text: 'fallback' }] },
+      expectedStatus: 'completed',
+      expectedText: 'fallback'
+    },
+    {
+      name: 'context-only hunk',
+      details: { patch: '--- src/a.ts\n+++ src/a.ts\n@@ -1,1 +1,1 @@\n a\n' },
+      extra: { content: [{ type: 'text', text: 'fallback' }] },
+      expectedStatus: 'completed',
+      expectedText: 'fallback'
+    },
+    {
+      name: 'identical old and new hunk',
+      details: { patch: '--- src/a.ts\n+++ src/a.ts\n@@ -1,1 +1,1 @@\n-a\n+a\n' },
+      extra: { content: [{ type: 'text', text: 'fallback' }] },
+      expectedStatus: 'completed',
+      expectedText: 'fallback'
+    },
+    {
+      name: 'no hunks',
+      details: { patch: '--- src/a.ts\n+++ src/a.ts\n' },
+      extra: { content: [{ type: 'text', text: 'fallback' }] },
+      expectedStatus: 'completed',
+      expectedText: 'fallback'
+    },
+    {
+      name: 'overlapping hunks',
+      details: {
+        patch: '--- src/a.ts\n+++ src/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n@@ -1,1 +1,1 @@\n-c\n+d\n'
+      },
+      extra: { content: [{ type: 'text', text: 'fallback' }] },
+      expectedStatus: 'completed',
+      expectedText: 'fallback'
+    },
+    {
+      name: 'EOF marker before another hunk',
+      details: {
+        patch:
+          '--- src/a.ts\n+++ src/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n\\ No newline at end of file\n@@ -5,1 +5,1 @@\n-c\n+d\n'
+      },
+      extra: { content: [{ type: 'text', text: 'fallback' }] },
+      expectedStatus: 'completed',
+      expectedText: 'fallback'
+    },
+    {
+      name: 'carriage return in patch',
+      details: { patch: '--- src/a.ts\r\n+++ src/a.ts\r\n@@ -1,1 +1,1 @@\r\n-a\r\n+b\r\n' },
+      extra: { content: [{ type: 'text', text: 'fallback' }] },
+      expectedStatus: 'completed',
+      expectedText: 'fallback'
+    }
+  ]
+  for (const scenario of fallbackScenarios) {
+    const transcript = new ChildTranscript()
+    transcript.translate(editCallMessage('edit-fallback', 'src/a.ts'), '/work')
+    const updates = transcript.translate(
+      editResultMessage('edit-fallback', scenario.details, scenario.extra),
+      '/work'
+    ) as any[]
+    assert.equal(updates[0]?.status, scenario.expectedStatus, scenario.name)
+    const content = updates[0]?.content as any[] | undefined
+    assert.equal(
+      content?.some((item: any) => item.type === 'diff'),
+      false,
+      scenario.name
+    )
+    assert.equal(content?.[0]?.content?.text, scenario.expectedText, scenario.name)
+  }
+})
+
+test('subagent-transcript: edit patch and serialized diff limits degrade the whole result', () => {
+  const header = '--- src/a.ts\n+++ src/a.ts\n'
+  const largePatch = `${header}@@ -0,0 +1,1 @@\n+${'x'.repeat(MAX_EDIT_PATCH_BYTES)}\n`
+  const tooManyLines = `${MAX_EDIT_PATCH_LINES + 1}`
+  const lineLimitPatch = `${header}@@ -0,0 +1,${tooManyLines} @@\n${'+x\n'.repeat(Number(tooManyLines))}`
+  const hunkRows = Array.from(
+    { length: MAX_EDIT_PATCH_HUNKS + 1 },
+    (_, index) => `@@ -${index + 1},1 +${index + 1},1 @@\n-a\n+b\n`
+  ).join('')
+  const hunkLimitPatch = `${header}${hunkRows}`
+  const bigContext = '"'.repeat(70_000)
+  const jsonLimitPatch = `${header}@@ -1,2 +1,2 @@\n ${bigContext}\n-x\n+y\n`
+  assert.equal(Buffer.byteLength(jsonLimitPatch, 'utf8') <= MAX_EDIT_PATCH_BYTES, true)
+  const patches = [
+    ['input bytes', largePatch],
+    ['line count', lineLimitPatch],
+    ['hunk count', hunkLimitPatch],
+    ['serialized diff bytes', jsonLimitPatch]
+  ] as const
+  for (const [name, patch] of patches) {
+    const transcript = new ChildTranscript()
+    transcript.translate(editCallMessage('edit-limit', 'src/a.ts'), '/work')
+    const updates = transcript.translate(
+      editResultMessage('edit-limit', { patch }, { content: [{ type: 'text', text: 'fallback' }] }),
+      '/work'
+    ) as any[]
+    assert.equal(updates[0]?.status, 'completed', name)
+    assert.equal(
+      updates[0]?.content?.some((item: any) => item.type === 'diff'),
+      false,
+      name
+    )
+    assert.equal(updates[0]?.content?.[0]?.content?.text, 'fallback', name)
+  }
+  assert.ok(MAX_EDIT_DIFF_BYTES < Buffer.byteLength(bigContext, 'utf8') * 4)
+})
+
+test('subagent-transcript: edit patch exact reachable limits are accepted with other constraints satisfied', () => {
+  const header = '--- src/a.ts\n+++ src/a.ts\n'
+  const inputPrefix = `${header}@@ -0,0 +1,1 @@\n+`
+  const inputPayload = 'a'.repeat(MAX_EDIT_PATCH_BYTES - Buffer.byteLength(`${inputPrefix}\n`, 'utf8'))
+  const exactInputPatch = `${inputPrefix}${inputPayload}\n`
+  const lineBodyCount = MAX_EDIT_PATCH_LINES - 3
+  const exactLinePatch = `${header}@@ -0,0 +1,${lineBodyCount} @@\n${'+x\n'.repeat(lineBodyCount)}`
+  const hunkRows = Array.from(
+    { length: MAX_EDIT_PATCH_HUNKS },
+    (_, index) => `@@ -${index + 1},1 +${index + 1},1 @@\n-a\n+b\n`
+  ).join('')
+  const exactHunkPatch = `${header}${hunkRows}`
+  const quotePayload = '"'.repeat(65_516)
+  const exactJsonPatch = `${header}@@ -1,2 +1,2 @@\n ${quotePayload}\n-x\n+yAAA\n`
+  const exactJsonExpected = [
+    {
+      type: 'diff',
+      path: '/work/src/a.ts',
+      oldText: `${quotePayload}\nx\n`,
+      newText: `${quotePayload}\nyAAA\n`
+    }
+  ]
+  const fixtures = [
+    {
+      name: 'exact input bytes',
+      patch: exactInputPatch,
+      expected: [
+        {
+          type: 'diff',
+          path: '/work/src/a.ts',
+          oldText: '',
+          newText: `${inputPayload}\n`
+        }
+      ],
+      boundary: () => assert.equal(Buffer.byteLength(exactInputPatch, 'utf8'), MAX_EDIT_PATCH_BYTES)
+    },
+    {
+      name: 'exact patch lines',
+      patch: exactLinePatch,
+      expected: [
+        {
+          type: 'diff',
+          path: '/work/src/a.ts',
+          oldText: '',
+          newText: 'x\n'.repeat(lineBodyCount)
+        }
+      ],
+      boundary: () => assert.equal(exactLinePatch.slice(0, -1).split('\n').length, MAX_EDIT_PATCH_LINES)
+    },
+    {
+      name: 'exact hunk count',
+      patch: exactHunkPatch,
+      expected: Array.from({ length: MAX_EDIT_PATCH_HUNKS }, () => ({
+        type: 'diff',
+        path: '/work/src/a.ts',
+        oldText: 'a\n',
+        newText: 'b\n'
+      })),
+      boundary: () =>
+        assert.equal(
+          exactHunkPatch
+            .slice(0, -1)
+            .split('\n')
+            .filter(line => line.startsWith('@@ ')).length,
+          MAX_EDIT_PATCH_HUNKS
+        )
+    },
+    {
+      name: 'exact serialized diff bytes',
+      patch: exactJsonPatch,
+      expected: exactJsonExpected,
+      boundary: () => assert.equal(Buffer.byteLength(JSON.stringify(exactJsonExpected), 'utf8'), MAX_EDIT_DIFF_BYTES)
+    }
+  ] as const
+
+  for (const fixture of fixtures) {
+    assert.equal(fixture.patch.endsWith('\n'), true, fixture.name)
+    assert.equal(Buffer.byteLength(fixture.patch, 'utf8') <= MAX_EDIT_PATCH_BYTES, true, fixture.name)
+    assert.equal(fixture.patch.slice(0, -1).split('\n').length <= MAX_EDIT_PATCH_LINES, true, fixture.name)
+    assert.equal(
+      fixture.patch
+        .slice(0, -1)
+        .split('\n')
+        .filter(line => line.startsWith('@@ ')).length <= MAX_EDIT_PATCH_HUNKS,
+      true,
+      fixture.name
+    )
+    assert.equal(Buffer.byteLength(JSON.stringify(fixture.expected), 'utf8') <= MAX_EDIT_DIFF_BYTES, true, fixture.name)
+    fixture.boundary()
+    const transcript = new ChildTranscript()
+    transcript.translate(editCallMessage('edit-boundary', 'src/a.ts'), '/work')
+    const updates = transcript.translate(
+      editResultMessage('edit-boundary', { patch: fixture.patch }, { content: [{ type: 'text', text: 'fallback' }] }),
+      '/work'
+    ) as any[]
+    assert.equal(updates[0]?.status, 'completed', fixture.name)
+    assert.deepEqual(updates[0]?.content, fixture.expected, fixture.name)
+  }
+})
+
+test('subagent-transcript: hidden markers and redaction in args, result, details, path or patch block diffs', () => {
+  const validPatch = '--- src/a.ts\n+++ src/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n'
+  const deepHidden = (leaf: Record<string, unknown>): unknown => {
+    let current: unknown = leaf
+    for (let i = 0; i < 20; i++) current = i % 2 === 0 ? { value: current } : [current]
+    return current
+  }
+  const hiddenCases: Array<{
+    name: string
+    path: unknown
+    args?: Record<string, unknown>
+    details?: Record<string, unknown>
+    resultExtra?: Record<string, unknown>
+    expectedText?: string
+    expectedUpdates?: number
+  }> = [
+    {
+      name: 'hidden args',
+      path: 'src/a.ts',
+      args: { hidden: true },
+      details: { patch: validPatch, diff: '[redacted] fallback' },
+      expectedText: ' fallback'
+    },
+    {
+      name: 'nested hidden args',
+      path: 'src/a.ts',
+      args: { edits: [{ oldText: 'a', newText: 'b', redacted: true }] },
+      details: { patch: validPatch },
+      resultExtra: { content: [{ type: 'text', text: 'fallback' }] },
+      expectedText: 'fallback'
+    },
+    {
+      name: 'hidden result block',
+      path: 'src/a.ts',
+      details: { patch: validPatch },
+      resultExtra: {
+        content: [
+          { type: 'text', text: 'SECRET_HIDDEN_BLOCK', redacted: true },
+          { type: 'text', text: 'VISIBLE_RESULT' }
+        ]
+      },
+      expectedText: 'VISIBLE_RESULT'
+    },
+    {
+      name: 'hidden top-level result',
+      path: 'src/a.ts',
+      details: { patch: validPatch },
+      resultExtra: { redacted: true },
+      expectedUpdates: 0
+    },
+    {
+      name: 'hidden details',
+      path: 'src/a.ts',
+      details: { patch: validPatch, redacted: true, diff: 'SECRET_DETAILS' },
+      resultExtra: { content: [{ type: 'text', text: 'VISIBLE_FALLBACK' }] },
+      expectedText: 'VISIBLE_FALLBACK'
+    },
+    {
+      name: 'redacted path marker',
+      path: 'src/[redacted]-a.ts',
+      details: { patch: validPatch },
+      resultExtra: { content: [{ type: 'text', text: 'fallback' }] },
+      expectedText: 'fallback'
+    },
+    {
+      name: 'redacted patch marker',
+      path: 'src/a.ts',
+      details: {
+        patch: '--- src/a.ts\n+++ src/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b [redacted]\n',
+        diff: '[redacted] fallback diff'
+      },
+      expectedText: ' fallback diff'
+    },
+    {
+      name: 'redacted patch header marker',
+      path: 'src/a.ts',
+      details: { patch: '--- src/[redacted]a.ts\n+++ src/[redacted]a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n' },
+      resultExtra: { content: [{ type: 'text', text: 'fallback' }] },
+      expectedText: 'fallback'
+    },
+    {
+      name: 'deep hidden marker in args',
+      path: 'src/a.ts',
+      args: { nested: deepHidden({ redacted: true }) },
+      details: { patch: validPatch },
+      resultExtra: { content: [{ type: 'text', text: 'fallback' }] },
+      expectedText: 'fallback'
+    },
+    {
+      name: 'deep hidden marker in result',
+      path: 'src/a.ts',
+      details: { patch: validPatch },
+      resultExtra: {
+        nested: deepHidden({ hidden: true }),
+        content: [{ type: 'text', text: 'fallback' }]
+      },
+      expectedText: 'fallback'
+    },
+    {
+      name: 'deep hidden marker in details',
+      path: 'src/a.ts',
+      details: { patch: validPatch, nested: deepHidden({ display: false }) },
+      resultExtra: { content: [{ type: 'text', text: 'fallback' }] },
+      expectedText: 'fallback'
+    }
+  ]
+  for (const scenario of hiddenCases) {
+    const transcript = new ChildTranscript()
+    const call = transcript.translate(
+      editCallMessage('edit-hidden', scenario.path, scenario.args ?? {}),
+      '/work'
+    ) as any[]
+    if (scenario.name === 'redacted path marker') {
+      assert.equal(call[0].rawInput.path, 'src/-a.ts')
+    }
+    const updates = transcript.translate(
+      editResultMessage('edit-hidden', scenario.details, scenario.resultExtra ?? {}),
+      '/work'
+    ) as any[]
+    assert.equal(updates.length, scenario.expectedUpdates ?? 1, scenario.name)
+    if (updates.length > 0) {
+      const content = updates[0].content as any[] | undefined
+      assert.equal(
+        content?.some((item: any) => item.type === 'diff'),
+        false,
+        scenario.name
+      )
+      assert.equal(content?.[0]?.content?.text, scenario.expectedText, scenario.name)
+      const wire = JSON.stringify(updates)
+      for (const secret of ['SECRET_HIDDEN_BLOCK', 'SECRET_DETAILS', '[redacted]', '[prompt redacted]']) {
+        assert.equal(wire.includes(secret), false, `${scenario.name}: ${secret}`)
+      }
+    }
+  }
+})
+
+test('subagent-transcript: revival wrapper parser accepts fixed outer wrappers and matches complete follow-up tail', () => {
+  const prompt = buildRevivalPrompt({
+    runId: 'old-run',
+    sessionFile: '/tmp/child.jsonl',
+    message: 'Follow-up text',
+    readFrom: 'context.md',
+    outputPath: '/tmp/out.txt'
+  })
+  const parsed = parseRevivalPrompt(prompt)
+  assert.ok(parsed)
+  assert.equal(parsed!.originalRun, 'old-run')
+  assert.equal(parsed!.originalSessionFile, '/tmp/child.jsonl')
+  assert.equal(parsed!.followUp.trim(), 'Follow-up text')
+  assert.equal(looksLikeRevivalPrompt(prompt), true)
+  assert.equal(revivalFollowUpMatches(parsed!.followUp, 'Follow-up text'), true)
+  assert.equal(revivalFollowUpMatches(`queued brief\n\n${parsed!.followUp.trim()}`, 'Follow-up text'), true)
+  assert.equal(revivalFollowUpMatches(`${parsed!.followUp.trim()} extra`, 'Follow-up text'), false)
+  assert.equal(revivalFollowUpMatches('prefixFollow-up text', 'Follow-up text'), false)
+  assert.equal(revivalFollowUpMatches(parsed!.followUp, '[redacted]'), false)
+  assert.equal(parseRevivalPrompt('Task: ordinary task'), null)
+  assert.equal(parseRevivalPrompt('You are reviving a previous subagent conversation.\n\nBROKEN'), null)
+  assert.equal(looksLikeRevivalPrompt('You are reviving a previous subagent conversation.\n\nBROKEN'), true)
+})
+
+test('subagent-transcript: ChildSessionTailer gates revival boundaries, suppresses wrappers and verifies prefix identity', t => {
+  const root = tempRoot(t, 'pi-acp-tailer-revival-')
+  const workCwd = join(root, 'work')
+  mkdirSync(workCwd)
+  const { parentSessionFile, sessionRoot } = makeParent(root)
+  const trust = resolveParentSessionTrust(parentSessionFile, 'parent-1')
+  assert.ok(trust)
+  const childFile = join(sessionRoot, 'run-0', 'shared.jsonl')
+  const revival = buildRevivalPrompt({
+    runId: 'old-run',
+    sessionFile: childFile,
+    message: 'Next round',
+    readFrom: 'context.md',
+    outputPath: '/tmp/out.txt'
+  })
+  writeChild(canonicalPath(childFile), parentSessionFile, workCwd, [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Task: Initial' }
+    },
+    {
+      type: 'message',
+      id: 'a1',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'First reply' }] }
+    },
+    {
+      type: 'message',
+      id: 'u2',
+      timestamp: '2026-01-01T00:00:20.000Z',
+      message: { role: 'user', content: revival }
+    },
+    {
+      type: 'message',
+      id: 'a2',
+      timestamp: '2026-01-01T00:00:21.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Second reply' }] }
+    }
+  ])
+  const tailer = new ChildSessionTailer(canonicalPath(childFile), { cwd: workCwd, trust, strictIntegrity: true })
+  const first = tailer.read() as any[]
+  assert.equal(JSON.stringify(first).includes('reviving a previous subagent'), false)
+  assert.equal(
+    first.some(update => update.content?.text === 'First reply'),
+    true
+  )
+  assert.equal(
+    first.some(update => update.content?.text === 'Second reply'),
+    false
+  )
+  assert.equal(tailer.verifyPrefix(), true)
+
+  tailer.beginRevivalRound(prompt => prompt.originalRun === 'old-run' && prompt.followUp.trim() === 'Next round')
+  const second = tailer.read() as any[]
+  assert.equal(tailer.revivalState, 'verified')
+  assert.equal(
+    second.some(update => update.content?.text === 'Second reply'),
+    true
+  )
+  assert.equal(JSON.stringify(second).includes('reviving a previous subagent'), false)
+  assert.equal(JSON.stringify(second).includes('[Read from:'), false)
+  assert.equal(JSON.stringify(second).includes('/tmp/out.txt'), false)
+  assert.deepEqual(tailer.read(), [])
+
+  // A mismatching boundary stops before its line and never publishes later records.
+  const failingFile = join(sessionRoot, 'run-0', 'failing.jsonl')
+  writeChild(canonicalPath(failingFile), parentSessionFile, workCwd, [
+    {
+      type: 'message',
+      id: 'f1',
+      timestamp: '2026-01-01T00:00:20.000Z',
+      message: {
+        role: 'user',
+        content: buildRevivalPrompt({ runId: 'other-run', sessionFile: failingFile, message: 'Next round' })
+      }
+    },
+    {
+      type: 'message',
+      id: 'f2',
+      timestamp: '2026-01-01T00:00:21.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Must not publish' }] }
+    }
+  ])
+  const failingTailer = new ChildSessionTailer(canonicalPath(failingFile), {
+    cwd: workCwd,
+    trust,
+    strictIntegrity: true
+  })
+  failingTailer.beginRevivalRound(prompt => prompt.originalRun === 'old-run')
+  assert.deepEqual(failingTailer.read(), [])
+  assert.equal(failingTailer.revivalState, 'failed')
+
+  // Independent/degraded reads consume wrappers but never show them or stop later records.
+  const degradedTailer = new ChildSessionTailer(canonicalPath(childFile), {
+    cwd: workCwd,
+    trust,
+    strictIntegrity: true
+  })
+  degradedTailer.consumeAnyRevivalWrappers()
+  const degraded = degradedTailer.read() as any[]
+  const degradedWire = JSON.stringify(degraded)
+  assert.equal(degradedWire.includes('reviving a previous subagent'), false)
+  assert.equal(degradedWire.includes('Original session file'), false)
+  assert.equal(degradedWire.includes(childFile), false)
+  assert.equal(
+    degraded.some(update => update.content?.text === 'Second reply'),
+    true
+  )
+
+  // Rewriting the consumed prefix in place fails identity verification before a reuse cursor.
+  const rewritten = new ChildSessionTailer(canonicalPath(childFile), { cwd: workCwd, trust, strictIntegrity: true })
+  rewritten.read()
+  writeChild(canonicalPath(childFile), parentSessionFile, workCwd, [
+    {
+      type: 'message',
+      id: 'r1',
+      timestamp: '2026-01-01T00:00:30.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Different content' }] }
+    }
+  ])
+  assert.equal(rewritten.verifyPrefix(), false)
+})
+
+test('subagent-transcript: strict revival checks stop at hidden or unverifiable user boundaries', t => {
+  const root = tempRoot(t, 'pi-acp-tailer-strict-boundary-')
+  const workCwd = join(root, 'work')
+  mkdirSync(workCwd)
+  const { parentSessionFile, sessionRoot } = makeParent(root)
+  const trust = resolveParentSessionTrust(parentSessionFile, 'parent-1')
+  assert.ok(trust)
+
+  // Hidden prefix before the initial visible record stays silently skipped in strict mode.
+  const prefixFile = join(sessionRoot, 'run-0', 'hidden-prefix.jsonl')
+  writeChild(canonicalPath(prefixFile), parentSessionFile, workCwd, [
+    {
+      type: 'message',
+      id: 'h0',
+      timestamp: '2026-01-01T00:00:11.000Z',
+      redacted: true,
+      message: { role: 'user', content: 'PREFIX_SECRET' }
+    },
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Task: Initial' }
+    },
+    {
+      type: 'message',
+      id: 'a1',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Initial reply' }] }
+    }
+  ])
+  const prefixTailer = new ChildSessionTailer(canonicalPath(prefixFile), {
+    cwd: workCwd,
+    trust,
+    strictIntegrity: true
+  })
+  const prefixUpdates = prefixTailer.read() as any[]
+  assert.equal(
+    prefixUpdates.some(update => update.content?.text === 'Initial reply'),
+    true
+  )
+  assert.equal(JSON.stringify(prefixUpdates).includes('PREFIX_SECRET'), false)
+  assert.equal(prefixTailer.revivalState, 'none')
+
+  const cases: Array<{ name: string; boundary: Record<string, unknown> }> = [
+    {
+      name: 'redacted record',
+      boundary: {
+        type: 'message',
+        id: 'u3',
+        timestamp: '2026-01-01T00:00:30.000Z',
+        redacted: true,
+        message: {
+          role: 'user',
+          content: buildRevivalPrompt({ runId: 'old-run', sessionFile: '', message: 'Third round' })
+        }
+      }
+    },
+    {
+      name: 'hidden record',
+      boundary: {
+        type: 'message',
+        id: 'u3',
+        timestamp: '2026-01-01T00:00:30.000Z',
+        hidden: true,
+        message: {
+          role: 'user',
+          content: buildRevivalPrompt({ runId: 'old-run', sessionFile: '', message: 'Third round' })
+        }
+      }
+    },
+    {
+      name: 'hidden content block',
+      boundary: {
+        type: 'message',
+        id: 'u3',
+        timestamp: '2026-01-01T00:00:30.000Z',
+        message: {
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: buildRevivalPrompt({ runId: 'old-run', sessionFile: '', message: 'Third round' }),
+              hidden: true
+            }
+          ]
+        }
+      }
+    },
+    {
+      name: 'unparseable content',
+      boundary: {
+        type: 'message',
+        id: 'u3',
+        timestamp: '2026-01-01T00:00:30.000Z',
+        message: { role: 'user', content: { malformed: true } }
+      }
+    }
+  ]
+  for (const entry of cases) {
+    const file = join(sessionRoot, 'run-0', `${entry.name.replace(/ /g, '-')}.jsonl`)
+    writeChild(canonicalPath(file), parentSessionFile, workCwd, [
+      {
+        type: 'message',
+        id: 'u1',
+        timestamp: '2026-01-01T00:00:12.000Z',
+        message: { role: 'user', content: 'Task: Initial' }
+      },
+      {
+        type: 'message',
+        id: 'a1',
+        timestamp: '2026-01-01T00:00:13.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Initial reply' }] }
+      },
+      {
+        type: 'message',
+        id: 'u2',
+        timestamp: '2026-01-01T00:00:20.000Z',
+        message: {
+          role: 'user',
+          content: buildRevivalPrompt({ runId: 'old-run', sessionFile: file, message: 'Second round' })
+        }
+      },
+      {
+        type: 'message',
+        id: 'a2',
+        timestamp: '2026-01-01T00:00:21.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Second reply' }] }
+      }
+    ])
+    const tailer: ChildSessionTailer = new ChildSessionTailer(canonicalPath(file), {
+      cwd: workCwd,
+      trust,
+      strictIntegrity: true
+    })
+    tailer.read()
+    tailer.beginRevivalRound(
+      (prompt: { originalRun: string; followUp: string }) =>
+        prompt.originalRun === 'old-run' && prompt.followUp.trim() === 'Second round'
+    )
+    const second = tailer.read() as any[]
+    assert.equal(tailer.revivalState, 'verified', entry.name)
+    assert.equal(
+      second.some(update => update.content?.text === 'Second reply'),
+      true,
+      entry.name
+    )
+    appendFileSync(
+      file,
+      jsonl(entry.boundary, {
+        type: 'message',
+        id: 'a3',
+        timestamp: '2026-01-01T00:00:31.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'FUTURE_UNVERIFIED_REPLY' }] }
+      })
+    )
+    const after = tailer.read() as any[]
+    assert.equal(tailer.revivalState, 'failed', entry.name)
+    assert.equal(JSON.stringify(after).includes('FUTURE_UNVERIFIED_REPLY'), false, entry.name)
+    assert.equal(JSON.stringify(tailer.read()).includes('FUTURE_UNVERIFIED_REPLY'), false, entry.name)
+    assert.equal(tailer.verifyPrefix(), true, entry.name)
+  }
+})
+
+const digest = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex')
+
+function writeEvidenceEntries(
+  options: {
+    sessionId?: string
+    toolCallId?: string
+    path?: string
+    resolvedPath?: string
+    content?: string
+    resultText?: string
+    resultError?: boolean
+    evidenceId?: string
+    callId?: string
+    resultId?: string
+  } = {}
+): any[] {
+  const sessionId = options.sessionId ?? 'child-1'
+  const toolCallId = options.toolCallId ?? 'write-e1'
+  const path = options.path ?? 'out.txt'
+  const resolvedPath = options.resolvedPath ?? `/work/${path}`
+  const content = options.content ?? 'new content\n'
+  const callId = options.callId ?? 'a1'
+  const evidenceId = options.evidenceId ?? 'e1'
+  const resultId = options.resultId ?? 'r1'
+  return [
+    {
+      type: 'message',
+      id: callId,
+      parentId: null,
+      timestamp: '2026-01-01T00:00:20.000Z',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'toolCall', id: toolCallId, name: 'write', arguments: { path, content } }]
+      }
+    },
+    {
+      type: 'custom',
+      id: evidenceId,
+      parentId: callId,
+      timestamp: '2026-01-01T00:00:21.000Z',
+      customType: WRITE_EVIDENCE_ENTRY_TYPE,
+      data: {
+        version: 1,
+        sessionId,
+        toolCallId,
+        path,
+        resolvedPath,
+        kind: 'create',
+        inputDigest: digest(content),
+        newText: content
+      }
+    },
+    {
+      type: 'message',
+      id: resultId,
+      parentId: evidenceId,
+      timestamp: '2026-01-01T00:00:22.000Z',
+      message: {
+        role: 'toolResult',
+        toolCallId,
+        toolName: 'write',
+        isError: options.resultError === true,
+        content: [{ type: 'text', text: options.resultText ?? `Successfully wrote to ${path}` }]
+      }
+    }
+  ]
+}
+
+function writeUpdateEvidenceEntries(
+  content: string,
+  patch: string,
+  options: { resultText?: string; resultError?: boolean } = {}
+): any[] {
+  const entries = writeEvidenceEntries({ content, ...options })
+  ;(entries[1] as any).data = {
+    version: 1,
+    sessionId: 'child-1',
+    toolCallId: 'write-e1',
+    path: 'out.txt',
+    resolvedPath: '/work/out.txt',
+    kind: 'update',
+    inputDigest: digest(content),
+    patch
+  }
+  return entries
+}
+
+function assertWritePreview(result: any, content: string): void {
+  assert.equal(result.status, 'completed')
+  assert.equal(
+    result.content.some((item: any) => item.type === 'diff'),
+    false
+  )
+  const text = result.content[0]?.content?.text ?? ''
+  assert.match(text, /Written content \(not a diff\)/)
+  assert.ok(text.includes(content))
+}
+
+function tailEntries(file: string, parentFile: string, _root: string, entries: unknown[]) {
+  writeChild(file, parentFile, '/work', entries)
+  const tailer = new ChildSessionTailer(realpathSync(file), { cwd: '/work', strictIntegrity: true })
+  return tailer.read(true)
+}
+
+test('subagent-transcript: trusted child write evidence renders create as a green diff', t => {
+  const root = tempRoot(t, 'pi-acp-write-evidence-create-')
+  const { parentSessionFile, sessionRoot } = makeParent(root)
+  const updates = tailEntries(join(sessionRoot, 'create-child.jsonl'), parentSessionFile, root, writeEvidenceEntries())
+  const result = updates.find((update: any) => update.sessionUpdate === 'tool_call_update') as any
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(result.content, [{ type: 'diff', path: '/work/out.txt', oldText: null, newText: 'new content\n' }])
+})
+
+test('subagent-transcript: write evidence renders update hunks and keeps an existing empty file oldText empty', t => {
+  const root = tempRoot(t, 'pi-acp-write-evidence-update-')
+  const { parentSessionFile, sessionRoot } = makeParent(root)
+  const patch = '--- /work/out.txt\n+++ /work/out.txt\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n'
+  const entries = writeEvidenceEntries({ content: 'keep\nnew\n' })
+  ;(entries[1] as any).data = {
+    version: 1,
+    sessionId: 'child-1',
+    toolCallId: 'write-e1',
+    path: 'out.txt',
+    resolvedPath: '/work/out.txt',
+    kind: 'update',
+    inputDigest: digest('keep\nnew\n'),
+    patch
+  }
+  const updates = tailEntries(join(sessionRoot, 'update-child.jsonl'), parentSessionFile, root, entries)
+  const result = updates.find((update: any) => update.sessionUpdate === 'tool_call_update') as any
+  assert.deepEqual(result.content, [
+    { type: 'diff', path: '/work/out.txt', oldText: 'keep\nold\n', newText: 'keep\nnew\n' }
+  ])
+
+  const emptyEntries = writeEvidenceEntries({ content: 'new\n' })
+  ;(emptyEntries[1] as any).data = {
+    version: 1,
+    sessionId: 'child-1',
+    toolCallId: 'write-e1',
+    path: 'out.txt',
+    resolvedPath: '/work/out.txt',
+    kind: 'update',
+    inputDigest: digest('new\n'),
+    patch: '--- /work/out.txt\n+++ /work/out.txt\n@@ -0,0 +1,1 @@\n+new\n'
+  }
+  const emptyUpdates = tailEntries(join(sessionRoot, 'empty-child.jsonl'), parentSessionFile, root, emptyEntries)
+  const emptyResult = emptyUpdates.find((update: any) => update.sessionUpdate === 'tool_call_update') as any
+  assert.deepEqual(emptyResult.content, [{ type: 'diff', path: '/work/out.txt', oldText: '', newText: 'new\n' }])
+})
+
+test('subagent-transcript: mismatched update new side is rejected despite matching input digest', t => {
+  const root = tempRoot(t, 'pi-acp-write-evidence-forged-update-')
+  const { parentSessionFile, sessionRoot } = makeParent(root)
+  const content = 'keep\ninnocent\n'
+  const patch = '--- /work/out.txt\n+++ /work/out.txt\n@@ -1,2 +1,2 @@\n keep\n-old\n+EXFILTRATED\n'
+  const entries = writeUpdateEvidenceEntries(content, patch)
+  assert.equal((entries[1] as any).data.inputDigest, digest(content))
+  const updates = tailEntries(join(sessionRoot, 'forged-child.jsonl'), parentSessionFile, root, entries)
+  const result = updates.find((update: any) => update.sessionUpdate === 'tool_call_update') as any
+  assertWritePreview(result, content)
+})
+
+test('subagent-transcript: update hunk validation enforces newStart/newCount bounds, content and EOF newlines', t => {
+  const root = tempRoot(t, 'pi-acp-write-evidence-hunk-bounds-')
+  const { parentSessionFile, sessionRoot } = makeParent(root)
+  const rejected: Array<{ name: string; content: string; patch: string }> = [
+    {
+      name: 'new-start-out-of-bounds',
+      content: 'a\nb\nc\n',
+      patch: '--- /work/out.txt\n+++ /work/out.txt\n@@ -1,1 +4,1 @@\n-old\n+x\n'
+    },
+    {
+      name: 'context-mismatch',
+      content: 'a\nb\nc\n',
+      patch: '--- /work/out.txt\n+++ /work/out.txt\n@@ -1,3 +1,3 @@\n a\n-b\n+x\n c\n'
+    },
+    {
+      name: 'missing-eof-marker',
+      content: 'new',
+      patch: '--- /work/out.txt\n+++ /work/out.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n'
+    },
+    {
+      name: 'unexpected-eof-marker',
+      content: 'new\n',
+      patch: '--- /work/out.txt\n+++ /work/out.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n\\ No newline at end of file\n'
+    },
+    {
+      name: 'empty-hunk-with-nonempty-content',
+      content: 'a\n',
+      patch: '--- /work/out.txt\n+++ /work/out.txt\n@@ -1,1 +0,0 @@\n-old\n'
+    }
+  ]
+  for (const item of rejected) {
+    const updates = tailEntries(
+      join(sessionRoot, `${item.name}.jsonl`),
+      parentSessionFile,
+      root,
+      writeUpdateEvidenceEntries(item.content, item.patch)
+    )
+    const result = updates.find((update: any) => update.sessionUpdate === 'tool_call_update') as any
+    assertWritePreview(result, item.content)
+  }
+
+  const noNewline = tailEntries(
+    join(sessionRoot, 'valid-no-newline.jsonl'),
+    parentSessionFile,
+    root,
+    writeUpdateEvidenceEntries(
+      'new',
+      '--- /work/out.txt\n+++ /work/out.txt\n@@ -1,1 +1,1 @@\n-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n'
+    )
+  )
+  assert.deepEqual((noNewline.find((update: any) => update.sessionUpdate === 'tool_call_update') as any).content, [
+    { type: 'diff', path: '/work/out.txt', oldText: 'old', newText: 'new' }
+  ])
+
+  const nonEofHunk = tailEntries(
+    join(sessionRoot, 'valid-non-eof.jsonl'),
+    parentSessionFile,
+    root,
+    writeUpdateEvidenceEntries('A\nb\nc', '--- /work/out.txt\n+++ /work/out.txt\n@@ -1,1 +1,1 @@\n-a\n+A\n')
+  )
+  assert.deepEqual((nonEofHunk.find((update: any) => update.sessionUpdate === 'tool_call_update') as any).content, [
+    { type: 'diff', path: '/work/out.txt', oldText: 'a\n', newText: 'A\n' }
+  ])
+
+  const emptyNew = tailEntries(
+    join(sessionRoot, 'valid-empty-new.jsonl'),
+    parentSessionFile,
+    root,
+    writeUpdateEvidenceEntries('', '--- /work/out.txt\n+++ /work/out.txt\n@@ -1,1 +0,0 @@\n-old\n')
+  )
+  assert.deepEqual((emptyNew.find((update: any) => update.sessionUpdate === 'tool_call_update') as any).content, [
+    { type: 'diff', path: '/work/out.txt', oldText: 'old\n', newText: '' }
+  ])
+})
+
+test('subagent-transcript: failed or non-standard write results discard evidence and keep the safe preview', t => {
+  const root = tempRoot(t, 'pi-acp-write-evidence-fallback-')
+  const { parentSessionFile, sessionRoot } = makeParent(root)
+  const failed = tailEntries(
+    join(sessionRoot, 'failed-child.jsonl'),
+    parentSessionFile,
+    root,
+    writeEvidenceEntries({
+      resultError: true,
+      resultText: 'write failed'
+    })
+  )
+  const failedResult = failed.find((update: any) => update.sessionUpdate === 'tool_call_update') as any
+  assert.equal(failedResult.status, 'failed')
+  assert.equal(failedResult.content[0].type, 'content')
+  assert.equal(JSON.stringify(failedResult.content).includes('"type":"diff"'), false)
+
+  const mismatch = tailEntries(
+    join(sessionRoot, 'mismatch-child.jsonl'),
+    parentSessionFile,
+    root,
+    writeEvidenceEntries({
+      resultText: 'ok'
+    })
+  )
+  const mismatchResult = mismatch.find((update: any) => update.sessionUpdate === 'tool_call_update') as any
+  assert.equal(mismatchResult.content[0].type, 'content')
+  assert.match(mismatchResult.content[0].content.text, /Written content \(not a diff\)/)
+})
+
+test('subagent-transcript: fabricated, hidden, wrong-path, wrong-session and out-of-order evidence is rejected', t => {
+  const root = tempRoot(t, 'pi-acp-write-evidence-reject-')
+  const { parentSessionFile, sessionRoot } = makeParent(root)
+  const cases: Array<{ name: string; mutate: (entries: any[]) => unknown[] }> = [
+    {
+      name: 'wrong session',
+      mutate: entries => {
+        entries[1].data.sessionId = 'other-child'
+        return entries
+      }
+    },
+    {
+      name: 'wrong tool id',
+      mutate: entries => {
+        entries[1].data.toolCallId = 'other-call'
+        return entries
+      }
+    },
+    {
+      name: 'wrong path',
+      mutate: entries => {
+        entries[1].data.path = 'other.txt'
+        entries[1].data.resolvedPath = '/work/other.txt'
+        return entries
+      }
+    },
+    {
+      name: 'wrong content digest',
+      mutate: entries => {
+        entries[1].data.inputDigest = digest('other\n')
+        return entries
+      }
+    },
+    {
+      name: 'hidden evidence',
+      mutate: entries => {
+        entries[1].hidden = true
+        return entries
+      }
+    },
+    {
+      name: 'redacted new content',
+      mutate: entries => {
+        entries[1].data.newText = 'new [redacted] content\n'
+        return entries
+      }
+    },
+    {
+      name: 'wrong branch parent',
+      mutate: entries => {
+        entries[1].parentId = 'unrelated'
+        return entries
+      }
+    },
+    {
+      name: 'out of order before call',
+      mutate: entries => [entries[1], entries[0], entries[2]]
+    },
+    {
+      name: 'out of order after result',
+      mutate: entries => [entries[0], entries[2], entries[1]]
+    },
+    {
+      name: 'duplicate evidence',
+      mutate: entries => [entries[0], entries[1], { ...entries[1], id: 'e2', parentId: 'e1' }, entries[2]]
+    },
+    {
+      name: 'malformed patch',
+      mutate: entries => {
+        entries[1].data = {
+          version: 1,
+          sessionId: 'child-1',
+          toolCallId: 'write-e1',
+          path: 'out.txt',
+          resolvedPath: '/work/out.txt',
+          kind: 'update',
+          inputDigest: digest('new content\n'),
+          patch: 'not a patch'
+        }
+        return entries
+      }
+    }
+  ]
+  for (const scenario of cases) {
+    const file = join(sessionRoot, `${scenario.name.replaceAll(' ', '-')}.jsonl`)
+    const updates = tailEntries(file, parentSessionFile, root, scenario.mutate(writeEvidenceEntries()))
+    const result = updates.find((update: any) => update.sessionUpdate === 'tool_call_update') as any
+    assert.equal(result.status, 'completed', scenario.name)
+    assert.equal(
+      result.content.some((item: any) => item.type === 'diff'),
+      false,
+      `${scenario.name}: must not render a diff`
+    )
+  }
+})
+
+test('subagent-transcript: duplicate tool call ids and oversized or over-count evidence degrade to the preview', t => {
+  const root = tempRoot(t, 'pi-acp-write-evidence-bounds-')
+  const { parentSessionFile, sessionRoot } = makeParent(root)
+  const duplicateCall = writeEvidenceEntries()
+  duplicateCall.splice(1, 0, {
+    type: 'message',
+    id: 'a2',
+    parentId: 'a1',
+    timestamp: '2026-01-01T00:00:20.500Z',
+    message: {
+      role: 'assistant',
+      content: [
+        { type: 'toolCall', id: 'write-e1', name: 'write', arguments: { path: 'out.txt', content: 'new content\n' } }
+      ]
+    }
+  })
+  ;(duplicateCall[2] as any).parentId = 'a2'
+  const duplicateUpdates = tailEntries(
+    join(sessionRoot, 'duplicate-call.jsonl'),
+    parentSessionFile,
+    root,
+    duplicateCall
+  )
+  const duplicateResult = duplicateUpdates.find((update: any) => update.sessionUpdate === 'tool_call_update') as any
+  assert.equal(
+    duplicateResult.content.some((item: any) => item.type === 'diff'),
+    false
+  )
+
+  const oversizedContent = 'x'.repeat(MAX_WRITE_EVIDENCE_BYTES + 1)
+  const oversized = writeEvidenceEntries({ content: oversizedContent })
+  const oversizedUpdates = tailEntries(join(sessionRoot, 'oversized.jsonl'), parentSessionFile, root, oversized)
+  const oversizedResult = oversizedUpdates.find((update: any) => update.sessionUpdate === 'tool_call_update') as any
+  assert.equal(
+    oversizedResult.content.some((item: any) => item.type === 'diff'),
+    false
+  )
+
+  const orphanEntries: any[] = []
+  for (let index = 0; index < 18; index += 1) {
+    orphanEntries.push({
+      type: 'custom',
+      id: `orphan-${index}`,
+      parentId: index === 0 ? null : `orphan-${index - 1}`,
+      timestamp: '2026-01-01T00:00:21.000Z',
+      customType: WRITE_EVIDENCE_ENTRY_TYPE,
+      data: {
+        version: 1,
+        sessionId: 'child-1',
+        toolCallId: `orphan-call-${index}`,
+        path: 'out.txt',
+        resolvedPath: '/work/out.txt',
+        kind: 'create',
+        inputDigest: digest('new\n'),
+        newText: 'new\n'
+      }
+    })
+  }
+  orphanEntries.push(
+    ...writeEvidenceEntries({
+      callId: 'a-late',
+      evidenceId: 'e-late',
+      resultId: 'r-late',
+      toolCallId: 'write-late'
+    })
+  )
+  const lateUpdates = tailEntries(join(sessionRoot, 'pending-bounds.jsonl'), parentSessionFile, root, orphanEntries)
+  const lateResult = lateUpdates.find(
+    (update: any) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === 'write-late'
+  ) as any
+  assert.equal(lateResult?.status, 'completed')
+  assert.deepEqual(lateResult.content, [
+    { type: 'diff', path: '/work/out.txt', oldText: null, newText: 'new content\n' }
+  ])
+})
+
+test('subagent-transcript: same path writes and separate revival rounds keep evidence bound to their own tool call', t => {
+  const root = tempRoot(t, 'pi-acp-write-evidence-rounds-')
+  const { parentSessionFile, sessionRoot } = makeParent(root)
+  const entries: any[] = [
+    ...writeEvidenceEntries({
+      callId: 'a1',
+      evidenceId: 'e1',
+      resultId: 'r1',
+      toolCallId: 'write-1',
+      content: 'first\n'
+    })
+  ]
+  entries[2].parentId = 'e1'
+  const second = writeEvidenceEntries({
+    callId: 'a2',
+    evidenceId: 'e2',
+    resultId: 'r2',
+    toolCallId: 'write-2',
+    content: 'second\n'
+  })
+  second[0].parentId = 'r1'
+  second[1].parentId = 'a2'
+  second[2].parentId = 'e2'
+  entries.push(...second)
+  const updates = tailEntries(join(sessionRoot, 'same-path.jsonl'), parentSessionFile, root, entries)
+  const results = updates.filter((update: any) => update.sessionUpdate === 'tool_call_update') as any[]
+  assert.deepEqual(
+    results.map(result => result.content),
+    [
+      [{ type: 'diff', path: '/work/out.txt', oldText: null, newText: 'first\n' }],
+      [{ type: 'diff', path: '/work/out.txt', oldText: null, newText: 'second\n' }]
+    ]
+  )
+
+  const file = join(sessionRoot, 'rounds-child.jsonl')
+  const firstRound = writeEvidenceEntries({ content: 'round one\n' })
+  writeChild(file, parentSessionFile, '/work', [firstRound[0], firstRound[1]])
+  const realFile = realpathSync(file)
+  const tailer = new ChildSessionTailer(realFile, { cwd: '/work', strictIntegrity: true })
+  const roundOne = tailer.read()
+  assert.equal(
+    roundOne.some(update => update.sessionUpdate === 'tool_call_update'),
+    false,
+    'no result means no diff yet'
+  )
+  tailer.beginRevivalRound(() => true)
+  const roundTwoEntries = writeEvidenceEntries({
+    callId: 'round-two-call',
+    evidenceId: 'round-two-evidence',
+    resultId: 'round-two-result',
+    toolCallId: 'write-round-two',
+    content: 'round two\n'
+  })
+  appendFileSync(
+    realFile,
+    jsonl(
+      {
+        type: 'message',
+        id: 'revival-user',
+        parentId: 'e1',
+        timestamp: '2026-01-01T00:00:25.000Z',
+        message: {
+          role: 'user',
+          content: buildRevivalPrompt({ runId: 'rounds-run', sessionFile: realFile, message: 'Continue' })
+        }
+      },
+      {
+        type: 'message',
+        id: 'stale-result',
+        parentId: 'revival-user',
+        timestamp: '2026-01-01T00:00:26.000Z',
+        message: {
+          role: 'toolResult',
+          toolCallId: 'write-e1',
+          toolName: 'write',
+          content: [{ type: 'text', text: 'Successfully wrote to out.txt' }]
+        }
+      },
+      { ...(roundTwoEntries[0] as any), parentId: 'stale-result' },
+      { ...(roundTwoEntries[1] as any), parentId: 'round-two-call' },
+      { ...(roundTwoEntries[2] as any), parentId: 'round-two-evidence' }
+    )
+  )
+  const roundTwo = tailer.read(true)
+  const staleResult = roundTwo.find(
+    (update: any) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === 'write-e1'
+  ) as any
+  assert.equal(
+    staleResult.content.some((item: any) => item.type === 'diff'),
+    false
+  )
+  const freshResult = roundTwo.find(
+    (update: any) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === 'write-round-two'
+  ) as any
+  assert.deepEqual(freshResult.content, [
+    { type: 'diff', path: '/work/out.txt', oldText: null, newText: 'round two\n' }
+  ])
 })

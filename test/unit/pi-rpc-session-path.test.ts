@@ -90,3 +90,55 @@ test(
     }
   }
 )
+
+test(
+  'PiRpcProcess clones env and writes the parent pid startup signal only on native POSIX launch',
+  { skip: process.platform === 'win32' },
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), 'pi-acp-managed-env-'))
+    const fixture = join(root, 'env-pi.cjs')
+    writeFileSync(
+      fixture,
+      [
+        "const { writeFileSync } = require('node:fs')",
+        "const readline = require('node:readline')",
+        "const output = process.argv[process.argv.indexOf('--session') + 1]",
+        'writeFileSync(output, JSON.stringify({ marker: process.env.PI_ACP_MANAGED_PARENT_PID ?? null }))',
+        'readline.createInterface({ input: process.stdin }).on("line", line => {',
+        '  const command = JSON.parse(line)',
+        "  process.stdout.write(JSON.stringify({ type: 'response', id: command.id, command: command.type, success: true, data: { sessionFile: output } }) + '\\n')",
+        '  setImmediate(() => process.exit(0))',
+        '})'
+      ].join('\n')
+    )
+    const launcher = join(root, 'pi')
+    writeFileSync(launcher, `#!/usr/bin/env node\nrequire('./env-pi.cjs')\n`)
+    chmodSync(launcher, 0o755)
+    const previous = process.env.PI_ACP_MANAGED_PARENT_PID
+    const originalPlatform = process.platform
+    try {
+      process.env.PI_ACP_MANAGED_PARENT_PID = 'stale-parent'
+      const sessionPath = join(root, 'posix.jsonl')
+      const proc = await PiRpcProcess.spawn({ cwd: root, piCommand: launcher, sessionPath })
+      proc.dispose()
+      assert.deepEqual(JSON.parse(readFileSync(sessionPath, 'utf8')), { marker: String(process.pid) })
+      assert.equal(process.env.PI_ACP_MANAGED_PARENT_PID, 'stale-parent')
+
+      if (process.platform !== 'win32') {
+        Object.defineProperty(process, 'platform', { value: 'win32' })
+        const cmdLauncher = join(root, 'pi.cmd')
+        writeFileSync(cmdLauncher, "#!/usr/bin/env node\nrequire('./env-pi.cjs')\n")
+        chmodSync(cmdLauncher, 0o755)
+        const windowsPath = join(root, 'windows.jsonl')
+        const windowsProc = await PiRpcProcess.spawn({ cwd: root, piCommand: cmdLauncher, sessionPath: windowsPath })
+        windowsProc.dispose()
+        assert.deepEqual(JSON.parse(readFileSync(windowsPath, 'utf8')), { marker: null })
+      }
+    } finally {
+      Object.defineProperty(process, 'platform', { value: originalPlatform })
+      if (previous === undefined) delete process.env.PI_ACP_MANAGED_PARENT_PID
+      else process.env.PI_ACP_MANAGED_PARENT_PID = previous
+      await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    }
+  }
+)

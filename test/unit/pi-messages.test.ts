@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import {
   displayedCustomMessageText,
   normalizePiMessageText,
-  piAssistantReplayChunks
+  piAssistantReplayChunks,
+  piUserReplayBlocks
 } from '../../src/acp/translate/pi-messages.js'
 import {
   AUTOMATIC_RULE_INJECTION_CUSTOM_TYPES,
@@ -87,5 +88,49 @@ test('displayedCustomMessageText: hides automatic rule injections by customType,
       content: RULE_INJECTION_TEXT
     }),
     ''
+  )
+})
+
+test('piUserReplayBlocks: preserves text and image order without changing text normalization', () => {
+  assert.deepEqual(
+    piUserReplayBlocks([
+      { type: 'text', text: 'before' },
+      { type: 'image', data: 'aW1n', mimeType: 'image/png' },
+      { type: 'text', text: '' },
+      { type: 'image', data: '', mimeType: 'image/png' },
+      { type: 'text', text: 'after' }
+    ]),
+    [
+      { type: 'text', text: 'before' },
+      { type: 'image', data: 'aW1n', mimeType: 'image/png' },
+      { type: 'text', text: 'after' }
+    ]
+  )
+  assert.deepEqual(piUserReplayBlocks('plain'), [{ type: 'text', text: 'plain' }])
+  assert.deepEqual(piUserReplayBlocks([{ type: 'image', data: 'cHVyZQ==', mimeType: 'image/jpeg' }]), [
+    { type: 'image', data: 'cHVyZQ==', mimeType: 'image/jpeg' }
+  ])
+  assert.deepEqual(piUserReplayBlocks(''), [])
+  assert.deepEqual(piUserReplayBlocks(undefined), [])
+  assert.deepEqual(piUserReplayBlocks({}), [])
+  assert.deepEqual(
+    piUserReplayBlocks([
+      null,
+      1,
+      'x',
+      { type: 'text', text: 123 },
+      { type: 'text', text: '' },
+      { type: 'image', data: 123, mimeType: 'image/png' },
+      { type: 'image', data: 'x', mimeType: '' },
+      { type: 'other' }
+    ]),
+    []
+  )
+  assert.equal(
+    normalizePiMessageText([
+      { type: 'text', text: 'a' },
+      { type: 'image', data: 'x', mimeType: 'image/png' }
+    ]),
+    'a'
   )
 })

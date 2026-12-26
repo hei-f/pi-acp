@@ -8,22 +8,29 @@ import {
   rmSync,
   symlinkSync,
   truncateSync,
+  unlinkSync,
   writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  SubagentNotificationRouter,
   SubagentTracker,
   clientSupportsSubagents,
   extractSubagentRun,
   isSubagentLaunchArgs,
+  isSubagentNotificationMessage,
+  isSubagentResumeTool,
   isSubagentTool,
+  parseResumeArgs,
+  subagentToolKind,
   readAsyncSubagentStatus,
   type SubagentNotificationUpdate
 } from '../../src/acp/subagents.js'
 import {
   NEUTRAL_DELEGATION_TEXT,
   RESERVED_DELEGATION_ID_PREFIX,
+  buildRevivalPrompt,
   finalSessionMessages
 } from '../helpers/subagent-messages.js'
 
@@ -511,7 +518,7 @@ test('subagents: SubagentTracker announces parent first, tails child transcript 
   assert.ok(announceAt >= 0 && childEntryAt > announceAt && parentEntryAt > childEntryAt)
   assert.deepEqual(
     childUpdates(published, childId).map(update => update.sessionUpdate),
-    ['session_message', 'agent_message_chunk', 'tool_call', 'tool_call_update']
+    ['tool_call', 'session_message', 'agent_message_chunk', 'tool_call', 'tool_call_update']
   )
   const childMessages = finalSessionMessages(published, childId)
   const parentMessages = finalSessionMessages(published, 'parent-1').filter(
@@ -519,7 +526,7 @@ test('subagents: SubagentTracker announces parent first, tails child transcript 
   )
   assert.deepEqual(
     childMessages.map(message => message.text),
-    ['Delegated  task']
+    ['Task']
   )
   assert.deepEqual(
     parentMessages.map(message => message.text),
@@ -575,7 +582,7 @@ test('subagents: running delegation links parent and child, updates late task by
       progress: [{ index: 0, agent: 'worker', status: 'running', sessionFile: childFile }]
     }
   }
-  tracker.onToolStart('tc-late', 'subagent', { agent: 'worker', label: 'Late child' })
+  tracker.onToolStart('tc-late', 'subagent', { agent: 'worker', task: 'Late visible task', label: 'Late child' })
   tracker.onToolUpdate('tc-late', progress)
   const childId = 'subagent:parent-1:tc-late:0'
   assert.deepEqual(childAnnouncements(published, childId).at(-1)?.state, { state: 'running' })
@@ -679,7 +686,7 @@ test('subagents: running delegation links parent and child, updates late task by
       update =>
         update.sessionUpdate === 'tool_call_update' &&
         (update as any).toolCallId === 'local-read' &&
-        (update as any).content?.[0]?.content?.text === 'late contents'
+        (update as any).content?.[0]?.content?.text === '```typescript\nlate contents\n```'
     ),
     true
   )
@@ -722,19 +729,15 @@ test('subagents: running delegation links parent and child, updates late task by
   )
   assert.deepEqual(
     finalParentMessages.map(message => message.text),
-    [NEUTRAL_DELEGATION_TEXT, NEUTRAL_DELEGATION_TEXT]
+    [NEUTRAL_DELEGATION_TEXT]
   )
   assert.equal(finalParentMessages[0]!.messageId, initialParentMessages[0]!.messageId)
+  assert.equal(finalParentMessages[0]!.recipientMessageId, finalChildMessages[0]!.messageId)
   assert.equal(finalChildMessages[0]!.messageId, initialChildMessages[0]!.messageId)
-  assert.notEqual(finalParentMessages[1]!.messageId, finalParentMessages[0]!.messageId)
   assert.notEqual(finalChildMessages[1]!.messageId, finalChildMessages[0]!.messageId)
-  assert.equal(finalChildMessages[1]!.messageId.startsWith(`${RESERVED_DELEGATION_ID_PREFIX}${childId}:child:1`), true)
-  assert.equal(
-    finalParentMessages[1]!.messageId.startsWith(`${RESERVED_DELEGATION_ID_PREFIX}${childId}:parent:1`),
-    true
-  )
-  assert.equal(finalChildMessages[1]!.senderMessageId, finalParentMessages[1]!.messageId)
-  assert.equal(finalParentMessages[1]!.recipientMessageId, finalChildMessages[1]!.messageId)
+  assert.equal(finalChildMessages[1]!.messageId.startsWith(RESERVED_DELEGATION_ID_PREFIX), false)
+  assert.equal(finalChildMessages[1]!.senderMessageId, undefined)
+  assert.equal(finalChildMessages[1]!.recipientMessageId, undefined)
   assert.equal(
     childUpdates(published, childId).some(
       update => update.sessionUpdate === 'agent_message_chunk' && update.content?.text === 'Second reply'
@@ -989,7 +992,11 @@ test('subagents: SubagentTracker fallback transcripts respect cwd precedence and
   })
   const partialId = 'subagent:parent-1:tc-partial:0'
   assert.equal(
-    childUpdates(published, partialId).some(update => update.sessionUpdate === 'tool_call'),
+    childUpdates(published, partialId).some(
+      update =>
+        update.sessionUpdate === 'tool_call' &&
+        !String((update as any).toolCallId ?? '').startsWith('subagent-metadata:')
+    ),
     false
   )
   assert.deepEqual(
@@ -1008,8 +1015,19 @@ test('subagents: SubagentTracker fallback transcripts respect cwd precedence and
     false
   )
   const updates = childUpdates(published, partialId)
-  assert.equal(updates.filter(update => update.sessionUpdate === 'tool_call').length, 1)
-  assert.deepEqual(updates.find(update => update.sessionUpdate === 'tool_call')._meta, {
+  const bashCall = updates.find(
+    update =>
+      update.sessionUpdate === 'tool_call' && !String((update as any).toolCallId ?? '').startsWith('subagent-metadata:')
+  )
+  assert.equal(
+    updates.filter(
+      update =>
+        update.sessionUpdate === 'tool_call' &&
+        !String((update as any).toolCallId ?? '').startsWith('subagent-metadata:')
+    ).length,
+    1
+  )
+  assert.deepEqual(bashCall?._meta, {
     terminal_info: { terminal_id: 'tool-bash', cwd: '/child' }
   })
 
@@ -1044,7 +1062,9 @@ test('subagents: SubagentTracker fallback transcripts respect cwd precedence and
   )
   const parentId = 'subagent:parent-1:tc-parent-cwd:0'
   assert.equal(
-    childUpdates(published, parentId).find(update => update.sessionUpdate === 'tool_call')._meta.terminal_info.cwd,
+    childUpdates(published, parentId).find(
+      update => update.sessionUpdate === 'tool_call' && (update as any).toolCallId === 'tool-bash'
+    )._meta.terminal_info.cwd,
     fixture.workCwd
   )
 
@@ -1229,7 +1249,7 @@ test('subagents: running status defers fallback for a late trusted child file wi
   const child = childUpdates(published, childId)
   assert.deepEqual(
     finalSessionMessages(published, childId).map(message => message.text),
-    ['REAL_TASK', 'SECOND_REAL_TASK']
+    ['LAUNCH_TASK', 'SECOND_REAL_TASK']
   )
   assert.equal(
     child.some(update => update.sessionUpdate === 'session_message' && update.messageId === 'msg-1'),
@@ -1248,7 +1268,7 @@ test('subagents: running status defers fallback for a late trusted child file wi
       update =>
         update.sessionUpdate === 'tool_call_update' &&
         update.toolCallId === 'local-result' &&
-        update.content?.[0]?.content?.text === 'Real tool result'
+        update.content?.[0]?.content?.text === '```typescript\nReal tool result\n```'
     ),
     true
   )
@@ -1260,14 +1280,19 @@ test('subagents: running status defers fallback for a late trusted child file wi
   const wire = JSON.stringify(published)
   assert.equal(wire.includes('STATUS_TASK'), false)
   assert.equal(wire.includes('STATUS_RESULT'), false)
-  assert.equal(wire.includes('LAUNCH_TASK'), false)
+  assert.equal(wire.includes('LAUNCH_TASK'), true)
+  const firstDelegationId = finalSessionMessages(published, childId)[0]!.messageId
+  const firstDelegationTexts = child
+    .filter(update => update.sessionUpdate === 'session_message' && update.messageId === firstDelegationId)
+    .map(update => update.content[0].text)
+  assert.deepEqual(firstDelegationTexts, [NEUTRAL_DELEGATION_TEXT, 'LAUNCH_TASK'])
 
   writeStatus(dir, { ...runningStatus, state: 'complete' })
   t.mock.timers.tick(1_000)
   const finalizedChild = childUpdates(published, childId)
   assert.deepEqual(
     finalSessionMessages(published, childId).map(message => message.text),
-    ['REAL_TASK', 'SECOND_REAL_TASK']
+    ['LAUNCH_TASK', 'SECOND_REAL_TASK']
   )
   assert.equal(
     finalizedChild.filter(update => update.sessionUpdate === 'tool_call_update' && update.toolCallId === 'local-result')
@@ -1340,7 +1365,7 @@ test('subagents: fileless child fallback settles once with task and tool results
   const textMessages = finalSessionMessages(published, textChildId)
   assert.deepEqual(
     textMessages.map(message => message.text),
-    ['NO_FILE_TASK']
+    ['NO_FILE_LAUNCH']
   )
   assert.equal(
     childUpdates(published, textChildId).filter(
@@ -1374,7 +1399,7 @@ test('subagents: fileless child fallback settles once with task and tool results
       update =>
         update.sessionUpdate === 'tool_call_update' &&
         update.toolCallId === 'no-file-tool' &&
-        update.content?.[0]?.content?.text === 'NO_FILE_TOOL_RESULT'
+        update.content?.[0]?.content?.text === '```typescript\nNO_FILE_TOOL_RESULT\n```'
     ),
     true
   )
@@ -1461,7 +1486,7 @@ test('subagents: async tool end with terminal results defers fallback until the 
   t.mock.timers.tick(1_000)
   assert.deepEqual(
     finalSessionMessages(published, childId).map(message => message.text),
-    ['REAL_TASK']
+    ['LAUNCH_TASK']
   )
   assert.deepEqual(
     finalSessionMessages(published, 'parent-1')
@@ -1490,7 +1515,7 @@ test('subagents: async tool end with terminal results defers fallback until the 
   t.mock.timers.tick(1_000)
   assert.deepEqual(
     finalSessionMessages(published, childId).map(message => message.text),
-    ['REAL_TASK']
+    ['LAUNCH_TASK']
   )
   assert.equal(
     childUpdates(published, childId).filter(
@@ -1503,6 +1528,7 @@ test('subagents: async tool end with terminal results defers fallback until the 
     1
   )
   assert.equal(JSON.stringify(published).includes('RESULT_TEXT'), false)
+  assert.equal(JSON.stringify(published).includes('REAL_TASK'), false)
 })
 
 test('subagents: fileless async terminal results keep fallback until settlement', t => {
@@ -1546,7 +1572,7 @@ test('subagents: fileless async terminal results keep fallback until settlement'
   t.mock.timers.tick(1_000)
   assert.deepEqual(
     finalSessionMessages(published, childId).map(message => message.text),
-    ['RESULT_TASK']
+    ['LAUNCH_TASK']
   )
   assert.equal(
     childUpdates(published, childId).filter(
@@ -2823,10 +2849,9 @@ test('subagents: launch task fallback distinguishes explicit hiding from missing
 
   // 快照显式隐藏任务时，即使启动 task 可见也不得补入。
   const snapshotHiddenCases: Array<Record<string, unknown>> = [
-    { index: 0, status: 'complete', task: '[prompt redacted]' },
     { index: 0, status: 'complete', task: '[redacted]' },
     { index: 0, status: 'complete', task: null },
-    { index: 0, status: 'complete', description: '[prompt redacted]' },
+    { index: 0, status: 'complete', description: '[redacted]' },
     { index: 0, status: 'complete', task: 'visible snapshot', redacted: true },
     { index: 0, status: 'complete', task: 'visible snapshot', hidden: true },
     { index: 0, status: 'complete', task: 'visible snapshot', display: false }
@@ -2857,7 +2882,7 @@ test('subagents: launch task fallback distinguishes explicit hiding from missing
   // 显式隐藏状态在后续字段缺失的快照后仍保留，不因重新计算候选而补入启动任务。
   tracker.onToolStart('tc-hidden-then-missing', 'subagent', { agent: 'worker', task: 'launch fallback task' })
   tracker.onToolUpdate('tc-hidden-then-missing', {
-    details: { mode: 'single', progress: [{ index: 0, status: 'running', task: '[prompt redacted]' }] }
+    details: { mode: 'single', progress: [{ index: 0, status: 'running', task: '[prompt redacted]', hidden: true }] }
   })
   tracker.onToolEnd(
     'tc-hidden-then-missing',
@@ -3011,6 +3036,7 @@ test('subagents: explicit hiding never adds hidden task text after visible progr
             agent: 'worker',
             status: 'complete',
             task: '[prompt redacted]',
+            hidden: true,
             finalOutput: 'Done after hide'
           }
         ]
@@ -3066,7 +3092,7 @@ test('subagents: explicit hiding never adds hidden task text after visible progr
   const visibleChild = childUpdates(published, visibleChildId)
   assert.deepEqual(
     finalSessionMessages(published, visibleChildId).map(message => message.text),
-    ['Visible snapshot task']
+    ['Visible launch task']
   )
   const visibleParentMessages = finalSessionMessages(published, 'parent-1').filter(
     message => message.recipientSessionId === visibleChildId
@@ -3094,7 +3120,7 @@ test('subagents: explicit late hiding retracts a shown delegation on the same re
       progress: [{ index: 0, agent: 'worker', status: 'running', sessionFile: childFile }]
     }
   }
-  tracker.onToolStart('tc-hide-after-shown', 'subagent', { agent: 'worker', task: 'LAUNCH_SECRET' })
+  tracker.onToolStart('tc-hide-after-shown', 'subagent', { agent: 'worker', task: 'VISIBLE_TASK' })
   tracker.onToolUpdate('tc-hide-after-shown', progress)
   const childId = 'subagent:parent-1:tc-hide-after-shown:0'
   const initialChildMessages = finalSessionMessages(published, childId)
@@ -3113,7 +3139,10 @@ test('subagents: explicit late hiding retracts a shown delegation on the same re
       type: 'message',
       id: 'u1',
       timestamp: '2026-01-01T00:00:12.000Z',
-      message: { role: 'user', content: 'VISIBLE_TASK' }
+      message: {
+        role: 'user',
+        content: 'Task: [Read from: /tmp/hide]\n\nVISIBLE_TASK\n\n---\n**Output:**\nHIDDEN_WRAPPER_SECRET'
+      }
     },
     {
       type: 'message',
@@ -3145,6 +3174,10 @@ test('subagents: explicit late hiding retracts a shown delegation on the same re
     shownChildMessages.map(message => message.text),
     ['VISIBLE_TASK']
   )
+  const wireBeforeHide = JSON.stringify(published)
+  for (const marker of ['HIDDEN_WRAPPER_SECRET', '[Read from:', '**Output:**', '[prompt redacted]']) {
+    assert.equal(wireBeforeHide.includes(marker), false, marker)
+  }
   assert.equal(shownChildMessages[0]!.messageId, reservedChildMessageId)
   assert.equal(shownChildMessages[0]!.senderMessageId, initialParentMessages[0]!.messageId)
   assert.equal(
@@ -3156,7 +3189,8 @@ test('subagents: explicit late hiding retracts a shown delegation on the same re
   assert.equal(
     childUpdates(published, childId).some(
       update =>
-        update.sessionUpdate === 'tool_call_update' && update.content?.[0]?.content?.text === 'Shown tool result'
+        update.sessionUpdate === 'tool_call_update' &&
+        update.content?.[0]?.content?.text === '```typescript\nShown tool result\n```'
     ),
     true
   )
@@ -3164,7 +3198,16 @@ test('subagents: explicit late hiding retracts a shown delegation on the same re
   const hideUpdate = {
     details: {
       mode: 'single',
-      progress: [{ index: 0, agent: 'worker', status: 'running', task: '[prompt redacted]', sessionFile: childFile }]
+      progress: [
+        {
+          index: 0,
+          agent: 'worker',
+          status: 'running',
+          task: '[prompt redacted]',
+          hidden: true,
+          sessionFile: childFile
+        }
+      ]
     }
   }
   const messagesBeforeHide = childUpdates(published, childId).filter(
@@ -3196,12 +3239,35 @@ test('subagents: explicit late hiding retracts a shown delegation on the same re
     true
   )
   assert.equal(
-    childUpdates(published, childId).some(update => update.content?.[0]?.content?.text === 'Shown tool result'),
+    childUpdates(published, childId).some(
+      update => update.content?.[0]?.content?.text === '```typescript\nShown tool result\n```'
+    ),
     true
   )
   const wireAfterHide = JSON.stringify(published)
-  assert.equal(wireAfterHide.includes('LAUNCH_SECRET'), false)
-  assert.equal(wireAfterHide.includes('prompt redacted'), false)
+  for (const marker of ['HIDDEN_WRAPPER_SECRET', '[Read from:', '**Output:**', '[prompt redacted]']) {
+    assert.equal(wireAfterHide.includes(marker), false, marker)
+  }
+
+  const routineAfterHide = {
+    details: {
+      mode: 'single',
+      progress: [
+        {
+          index: 0,
+          agent: 'worker',
+          status: 'running',
+          task: '[prompt redacted]',
+          sessionFile: childFile
+        }
+      ]
+    }
+  }
+  tracker.onToolUpdate('tc-hide-after-shown', routineAfterHide)
+  assert.deepEqual(
+    finalSessionMessages(published, childId).map(message => message.text),
+    [NEUTRAL_DELEGATION_TEXT]
+  )
 
   appendFileSync(
     childFile,
@@ -3220,7 +3286,7 @@ test('subagents: explicit late hiding retracts a shown delegation on the same re
       }
     )
   )
-  tracker.onToolUpdate('tc-hide-after-shown', hideUpdate)
+  tracker.onToolUpdate('tc-hide-after-shown', routineAfterHide)
   const finalChildMessages = finalSessionMessages(published, childId)
   const finalParentMessages = finalSessionMessages(published, 'parent-1').filter(
     message => message.recipientSessionId === childId
@@ -3231,11 +3297,10 @@ test('subagents: explicit late hiding retracts a shown delegation on the same re
   )
   assert.equal(finalChildMessages[0]!.messageId, reservedChildMessageId)
   assert.notEqual(finalChildMessages[1]!.messageId, reservedChildMessageId)
-  assert.equal(finalChildMessages[1]!.senderMessageId, finalParentMessages[1]!.messageId)
-  assert.equal(finalParentMessages[1]!.recipientMessageId, finalChildMessages[1]!.messageId)
+  assert.equal(finalChildMessages[1]!.senderMessageId, undefined)
   assert.deepEqual(
     finalParentMessages.map(message => message.text),
-    [NEUTRAL_DELEGATION_TEXT, NEUTRAL_DELEGATION_TEXT]
+    [NEUTRAL_DELEGATION_TEXT]
   )
   assert.equal(
     childUpdates(published, childId).some(update => update.content?.text === 'Second reply'),
@@ -3342,11 +3407,10 @@ test('subagents: hidden task late transcript is not backfilled and does not swal
     )
     assert.deepEqual(
       parentMessages.map(message => message.text),
-      [NEUTRAL_DELEGATION_TEXT, NEUTRAL_DELEGATION_TEXT],
+      [NEUTRAL_DELEGATION_TEXT],
       entry.key
     )
-    assert.equal(childMessages[1]!.senderMessageId, parentMessages[1]!.messageId, entry.key)
-    assert.equal(parentMessages[1]!.recipientMessageId, childMessages[1]!.messageId, entry.key)
+    assert.equal(childMessages[1]!.senderMessageId, undefined, entry.key)
     tracker.onToolEnd(
       entry.key,
       {
@@ -3363,6 +3427,847 @@ test('subagents: hidden task late transcript is not backfilled and does not swal
       entry.key
     )
   }
+})
+
+test('subagents: routine progress redaction shows unique public task without wrapped first prompt', t => {
+  const fixture = makeParent(t)
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+
+  const publicTask = 'PUBLIC_AUTHOR_TASK'
+  const wrappedPrompt = `Task: [Read from: /tmp/source]\n\nYou are a delegated subagent running from a fork of the parent session.\nTask:\n${publicTask}\n\n---\n**Output:**\nINTERNAL_OUTPUT_INSTRUCTION`
+  const childFile = join(fixture.sessionRoot, 'run-0', 'routine-progress.jsonl')
+  const progress = {
+    details: {
+      mode: 'single',
+      progress: [
+        {
+          index: 0,
+          agent: 'worker',
+          status: 'running',
+          task: '[prompt redacted]',
+          description: '[prompt redacted]',
+          sessionFile: childFile
+        }
+      ]
+    }
+  }
+  tracker.onToolStart('tc-routine-progress', 'subagent', { agent: 'worker', task: publicTask })
+  tracker.onToolUpdate('tc-routine-progress', progress)
+  const childId = 'subagent:parent-1:tc-routine-progress:0'
+  const initialMessages = finalSessionMessages(published, childId)
+  assert.deepEqual(
+    initialMessages.map(message => message.text),
+    [NEUTRAL_DELEGATION_TEXT]
+  )
+  const reservedId = initialMessages[0]!.messageId
+
+  writeChild(fixture, 'routine-progress.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: wrappedPrompt }
+    },
+    {
+      type: 'message',
+      id: 'a1',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Progress reply' }] }
+    },
+    {
+      type: 'message',
+      id: 'u2',
+      timestamp: '2026-01-01T00:00:14.000Z',
+      message: { role: 'user', content: 'LATER_PUBLIC_TASK' }
+    }
+  ])
+  tracker.onToolUpdate('tc-routine-progress', progress)
+
+  const childUpdatesForChild = childUpdates(published, childId)
+  const rawFirst = childUpdatesForChild.filter(
+    update => update.sessionUpdate === 'session_message' && update.messageId === reservedId
+  )
+  assert.deepEqual(
+    rawFirst.map(update => update.content[0].text),
+    [NEUTRAL_DELEGATION_TEXT, publicTask]
+  )
+  const childMessages = finalSessionMessages(published, childId)
+  const parentMessages = finalSessionMessages(published, 'parent-1').filter(
+    message => message.recipientSessionId === childId
+  )
+  assert.deepEqual(
+    childMessages.map(message => message.text),
+    [publicTask, 'LATER_PUBLIC_TASK']
+  )
+  assert.deepEqual(
+    parentMessages.map(message => message.text),
+    [NEUTRAL_DELEGATION_TEXT]
+  )
+  assert.equal(childMessages[0]!.messageId, reservedId)
+  assert.equal(childMessages[0]!.messageId.startsWith(`${RESERVED_DELEGATION_ID_PREFIX}${childId}:child:0`), true)
+  assert.equal(childMessages[0]!.senderMessageId, parentMessages[0]!.messageId)
+  assert.equal(parentMessages[0]!.recipientMessageId, childMessages[0]!.messageId)
+  assert.equal(
+    childUpdatesForChild.some(
+      update => update.sessionUpdate === 'agent_message_chunk' && update.content?.text === 'Progress reply'
+    ),
+    true
+  )
+  const childWire = JSON.stringify(childUpdatesForChild)
+  for (const marker of ['[Read from:', '**Output:**', 'INTERNAL_OUTPUT_INSTRUCTION', '[prompt redacted]']) {
+    assert.equal(childWire.includes(marker), false, marker)
+  }
+  assert.equal(JSON.stringify(parentMessages).includes(publicTask), false)
+})
+
+test('subagents: routine async status redaction shows public task and replay keeps it without duplicates', t => {
+  const fixture = makeParent(t)
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+
+  const publicTask = 'ASYNC_PUBLIC_TASK'
+  const wrappedPrompt =
+    `Task: [Read from: /tmp/source]\n\nYou are a delegated subagent running from a fork of the parent session.\n` +
+    `Task:\n${publicTask}\n\n---\n**Output:**\nINTERNAL_ASYNC_OUTPUT`
+  const childFile = writeChild(fixture, 'async-routine.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: wrappedPrompt }
+    },
+    {
+      type: 'message',
+      id: 'a1',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Async reply' }] }
+    }
+  ])
+  const dir = makeAsyncDir(t, 'run-routine-async')
+  writeStatus(dir, {
+    runId: 'run-routine-async',
+    sessionId: 'parent-1',
+    toolCallId: 'tc-routine-async',
+    sessionRoot: fixture.sessionRoot,
+    state: 'complete',
+    steps: [
+      {
+        index: 0,
+        agent: 'worker',
+        status: 'complete',
+        description: '[prompt redacted]',
+        sessionFile: childFile
+      }
+    ]
+  })
+  tracker.onToolStart('tc-routine-async', 'subagent', { agent: 'worker', task: publicTask, async: true })
+  tracker.onToolEnd(
+    'tc-routine-async',
+    { details: { mode: 'single', asyncId: 'run-routine-async', asyncDir: dir, results: [] } },
+    false
+  )
+  const childId = 'subagent:parent-1:tc-routine-async:0'
+  const childMessages = finalSessionMessages(published, childId)
+  const parentMessages = finalSessionMessages(published, 'parent-1').filter(
+    message => message.recipientSessionId === childId
+  )
+  assert.deepEqual(
+    childMessages.map(message => message.text),
+    [publicTask]
+  )
+  assert.deepEqual(
+    parentMessages.map(message => message.text),
+    [NEUTRAL_DELEGATION_TEXT]
+  )
+  assert.equal(childMessages[0]!.senderMessageId, parentMessages[0]!.messageId)
+  assert.equal(parentMessages[0]!.recipientMessageId, childMessages[0]!.messageId)
+  const childWire = JSON.stringify(childUpdates(published, childId))
+  for (const marker of ['[Read from:', '**Output:**', 'INTERNAL_ASYNC_OUTPUT', '[prompt redacted]']) {
+    assert.equal(childWire.includes(marker), false, marker)
+  }
+  assert.equal(childWire.includes('Async reply'), true)
+  assert.equal(JSON.stringify(parentMessages).includes(publicTask), false)
+
+  const replayPublished: Published[] = []
+  const replayTracker = createTracker(fixture, { published: replayPublished })
+  t.after(() => replayTracker.dispose())
+  const replayArgs = Object.freeze({ agent: 'worker', task: publicTask })
+  const replayResult = Object.freeze({
+    details: {
+      mode: 'single',
+      results: [
+        {
+          index: 0,
+          agent: 'worker',
+          status: 'complete',
+          task: '[prompt redacted]',
+          description: '[prompt redacted]',
+          sessionFile: childFile
+        }
+      ]
+    }
+  })
+  replayTracker.replay('tc-routine-replay', replayArgs, replayResult)
+  replayTracker.replay('tc-routine-replay', replayArgs, replayResult)
+  replayTracker.resume()
+  const replayChildId = 'subagent:parent-1:tc-routine-replay:0'
+  const replayChildMessages = finalSessionMessages(replayPublished, replayChildId)
+  const replayParentMessages = finalSessionMessages(replayPublished, 'parent-1').filter(
+    message => message.recipientSessionId === replayChildId
+  )
+  assert.deepEqual(
+    replayChildMessages.map(message => message.text),
+    [publicTask]
+  )
+  assert.deepEqual(
+    replayParentMessages.map(message => message.text),
+    [NEUTRAL_DELEGATION_TEXT]
+  )
+  assert.equal(
+    childUpdates(replayPublished, replayChildId).filter(update => update.sessionUpdate === 'session_message').length,
+    1
+  )
+  assert.equal(
+    childUpdates(replayPublished, replayChildId).some(update => update.content?.text === 'Async reply'),
+    true
+  )
+  const replayWire = JSON.stringify(childUpdates(replayPublished, replayChildId))
+  for (const marker of ['[Read from:', '**Output:**', 'INTERNAL_ASYNC_OUTPUT', '[prompt redacted]']) {
+    assert.equal(replayWire.includes(marker), false, marker)
+  }
+})
+
+test('subagents: ordinary async parallel positional status maps public tasks by position without wrapped prompts', t => {
+  const fixture = makeParent(t)
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+
+  const wrapped = (label: string) =>
+    `Task: [Read from: /tmp/${label}]\n\nYou are a delegated subagent running from a fork of the parent session.\n` +
+    `Task:\nPOSITIONAL_${label}\n\n---\n**Output:**\nINTERNAL_OUTPUT_${label}`
+  const childA = writeChild(fixture, 'positional-a.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: wrapped('A') }
+    },
+    {
+      type: 'message',
+      id: 'a1',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Reply A' }] }
+    }
+  ])
+  const childB = writeChild(fixture, 'positional-b.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: wrapped('B') }
+    },
+    {
+      type: 'message',
+      id: 'a1',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Reply B' }] }
+    }
+  ])
+  const dir = makeAsyncDir(t, 'run-positional-parallel')
+  writeStatus(dir, {
+    runId: 'run-positional-parallel',
+    sessionId: 'parent-1',
+    toolCallId: 'tc-positional-parallel',
+    sessionRoot: fixture.sessionRoot,
+    mode: 'parallel',
+    state: 'complete',
+    chainStepCount: 1,
+    parallelGroups: [{ start: 0, count: 2, stepIndex: 0 }],
+    steps: [
+      { agent: 'worker', description: '[prompt redacted]', status: 'complete', sessionFile: childA },
+      { agent: 'worker', description: '[prompt redacted]', status: 'complete', sessionFile: childB }
+    ]
+  })
+  const tasks = Object.freeze([
+    Object.freeze({ agent: 'worker', task: 'POSITIONAL_PUBLIC_A' }),
+    Object.freeze({ agent: 'worker', task: 'POSITIONAL_PUBLIC_B' })
+  ])
+  tracker.onToolStart('tc-positional-parallel', 'subagent', Object.freeze({ tasks, async: true }))
+  tracker.onToolEnd(
+    'tc-positional-parallel',
+    { details: { mode: 'parallel', asyncId: 'run-positional-parallel', asyncDir: dir, results: [] } },
+    false
+  )
+
+  for (const [index, expected, other, letter, reply] of [
+    [0, 'POSITIONAL_PUBLIC_A', 'POSITIONAL_PUBLIC_B', 'A', 'Reply A'],
+    [1, 'POSITIONAL_PUBLIC_B', 'POSITIONAL_PUBLIC_A', 'B', 'Reply B']
+  ] as const) {
+    const childId = `subagent:parent-1:tc-positional-parallel:${index}`
+    const childMessages = finalSessionMessages(published, childId)
+    const parentMessages = finalSessionMessages(published, 'parent-1').filter(
+      message => message.recipientSessionId === childId
+    )
+    assert.deepEqual(
+      childMessages.map(message => message.text),
+      [expected]
+    )
+    assert.deepEqual(
+      parentMessages.map(message => message.text),
+      [NEUTRAL_DELEGATION_TEXT]
+    )
+    assert.equal(childMessages[0]!.senderMessageId, parentMessages[0]!.messageId)
+    assert.equal(parentMessages[0]!.recipientMessageId, childMessages[0]!.messageId)
+    const wire = JSON.stringify(childUpdates(published, childId))
+    for (const marker of [
+      `POSITIONAL_${letter}`,
+      `INTERNAL_OUTPUT_${letter}`,
+      other,
+      '[Read from:',
+      '**Output:**',
+      '[prompt redacted]'
+    ]) {
+      assert.equal(wire.includes(marker), false, marker)
+    }
+    assert.equal(wire.includes(reply), true)
+  }
+})
+
+test('subagents: ordinary async parallel positional status keeps order for failed and pending tasks', t => {
+  const fixture = makeParent(t)
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+
+  const childA = writeChild(fixture, 'positional-failed.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Task: [Read from: /tmp/a]\n\nFAILED_WRAPPED_A' }
+    }
+  ])
+  const dir = makeAsyncDir(t, 'run-positional-failed')
+  writeStatus(dir, {
+    runId: 'run-positional-failed',
+    sessionId: 'parent-1',
+    toolCallId: 'tc-positional-failed',
+    sessionRoot: fixture.sessionRoot,
+    mode: 'parallel',
+    state: 'failed',
+    chainStepCount: 1,
+    parallelGroups: [{ start: 0, count: 2, stepIndex: 0 }],
+    steps: [
+      { agent: 'worker', description: '[prompt redacted]', status: 'failed', sessionFile: childA },
+      { agent: 'worker', description: '[prompt redacted]', status: 'pending' }
+    ]
+  })
+  tracker.onToolStart('tc-positional-failed', 'subagent', {
+    tasks: [
+      { agent: 'worker', task: 'POSITIONAL_FAILED_A' },
+      { agent: 'worker', task: 'POSITIONAL_PENDING_B' }
+    ],
+    async: true
+  })
+  tracker.onToolEnd(
+    'tc-positional-failed',
+    { details: { mode: 'parallel', asyncId: 'run-positional-failed', asyncDir: dir, results: [] } },
+    false
+  )
+  for (const [index, expected] of [
+    [0, 'POSITIONAL_FAILED_A'],
+    [1, 'POSITIONAL_PENDING_B']
+  ] as const) {
+    const childId = `subagent:parent-1:tc-positional-failed:${index}`
+    const childMessages = finalSessionMessages(published, childId)
+    const parentMessages = finalSessionMessages(published, 'parent-1').filter(
+      message => message.recipientSessionId === childId
+    )
+    assert.deepEqual(
+      childMessages.map(message => message.text),
+      [expected]
+    )
+    assert.deepEqual(
+      parentMessages.map(message => message.text),
+      [NEUTRAL_DELEGATION_TEXT]
+    )
+  }
+  const wire = JSON.stringify(published)
+  for (const marker of ['FAILED_WRAPPED_A', '[Read from:', '[prompt redacted]']) {
+    assert.equal(wire.includes(marker), false, marker)
+  }
+})
+
+test('subagents: positional task matching rejects non-ordinary status and launch shapes', t => {
+  const fixture = makeParent(t)
+  const tasks = Object.freeze([
+    Object.freeze({ agent: 'worker', task: 'POSITIONAL_PUBLIC_A' }),
+    Object.freeze({ agent: 'worker', task: 'POSITIONAL_PUBLIC_B' })
+  ])
+  const rows = [
+    { agent: 'worker', description: '[prompt redacted]', status: 'complete' },
+    { agent: 'worker', description: '[prompt redacted]', status: 'complete' }
+  ]
+  const assertNeutral = (name: string, args: Record<string, unknown>, status: Record<string, unknown>) => {
+    const published: Published[] = []
+    const tracker = createTracker(fixture, { published })
+    const dir = makeAsyncDir(t, `run-${name}`)
+    writeStatus(dir, {
+      runId: `run-${name}`,
+      sessionId: 'parent-1',
+      toolCallId: `tc-${name}`,
+      sessionRoot: fixture.sessionRoot,
+      ...status
+    })
+    tracker.onToolStart(`tc-${name}`, 'subagent', { ...args, async: true })
+    tracker.onToolEnd(
+      `tc-${name}`,
+      { details: { mode: 'parallel', asyncId: `run-${name}`, asyncDir: dir, results: [] } },
+      false
+    )
+    const childIds = allChildIds(published)
+    assert.ok(childIds.length > 0, name)
+    for (const childId of childIds) {
+      assert.deepEqual(
+        finalSessionMessages(published, childId).map(message => message.text),
+        [NEUTRAL_DELEGATION_TEXT],
+        name
+      )
+    }
+    assert.equal(JSON.stringify(published).includes('POSITIONAL_PUBLIC'), false, name)
+    tracker.dispose()
+  }
+
+  assertNeutral(
+    'workflow-mode',
+    { tasks },
+    {
+      mode: 'workflow',
+      state: 'complete',
+      parallelGroups: [{ start: 0, count: 2, stepIndex: 0 }],
+      steps: rows
+    }
+  )
+  assertNeutral(
+    'workflow-evidence',
+    { tasks },
+    {
+      mode: 'parallel',
+      state: 'complete',
+      workflow: { trace: [] },
+      parallelGroups: [{ start: 0, count: 2, stepIndex: 0 }],
+      steps: rows
+    }
+  )
+  assertNeutral(
+    'row-identity',
+    { tasks },
+    {
+      mode: 'parallel',
+      state: 'complete',
+      parallelGroups: [{ start: 0, count: 2, stepIndex: 0 }],
+      steps: rows.map((row, index) => ({ ...row, workflowKey: `other-${index}` }))
+    }
+  )
+  assertNeutral(
+    'missing-groups',
+    { tasks },
+    {
+      mode: 'parallel',
+      state: 'complete',
+      steps: rows
+    }
+  )
+  assertNeutral(
+    'truncated-status',
+    { tasks },
+    {
+      mode: 'parallel',
+      state: 'complete',
+      truncation: { truncated: true },
+      parallelGroups: [{ start: 0, count: 2, stepIndex: 0 }],
+      steps: rows
+    }
+  )
+  assertNeutral(
+    'step-count-mismatch',
+    { tasks },
+    {
+      mode: 'parallel',
+      state: 'complete',
+      parallelGroups: [{ start: 0, count: 3, stepIndex: 0 }],
+      steps: [...rows, { agent: 'worker', description: '[prompt redacted]', status: 'complete' }]
+    }
+  )
+  assertNeutral(
+    'workflow-launch-args',
+    { workflow: 'parallel', args: { tasks } },
+    {
+      mode: 'parallel',
+      state: 'complete',
+      parallelGroups: [{ start: 0, count: 2, stepIndex: 0 }],
+      steps: rows
+    }
+  )
+})
+
+test('subagents: ambiguous launch matching keeps placeholders instead of wrapped prompts', t => {
+  const fixture = makeParent(t)
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+
+  const childA = writeChild(fixture, 'ambiguous-a.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Task: [Read from: /tmp/a]\n\nAMBIGUOUS_A_WRAPPED' }
+    },
+    {
+      type: 'message',
+      id: 'a1',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Reply A' }] }
+    },
+    {
+      type: 'message',
+      id: 'u2',
+      timestamp: '2026-01-01T00:00:14.000Z',
+      message: { role: 'user', content: 'FOLLOWUP_A' }
+    }
+  ])
+  const childB = writeChild(fixture, 'ambiguous-b.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Task: [Read from: /tmp/b]\n\nAMBIGUOUS_B_WRAPPED' }
+    },
+    {
+      type: 'message',
+      id: 'a1',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Reply B' }] }
+    },
+    {
+      type: 'message',
+      id: 'u2',
+      timestamp: '2026-01-01T00:00:14.000Z',
+      message: { role: 'user', content: 'FOLLOWUP_B' }
+    }
+  ])
+  tracker.onToolStart('tc-ambiguous-prompts', 'subagent', {
+    tasks: [
+      { agent: 'worker', task: 'AMBIGUOUS_LAUNCH_A' },
+      { agent: 'worker', task: 'AMBIGUOUS_LAUNCH_B' }
+    ]
+  })
+  tracker.onToolUpdate('tc-ambiguous-prompts', {
+    details: {
+      mode: 'parallel',
+      progress: [
+        { agent: 'worker', status: 'running', task: '[prompt redacted]', sessionFile: childA },
+        { agent: 'worker', status: 'running', description: '[prompt redacted]', sessionFile: childB }
+      ]
+    }
+  })
+  for (const [key, followup, otherFollowup] of [
+    ['0', 'FOLLOWUP_A', 'FOLLOWUP_B'],
+    ['1', 'FOLLOWUP_B', 'FOLLOWUP_A']
+  ] as const) {
+    const childId = `subagent:parent-1:tc-ambiguous-prompts:${key}`
+    const childMessages = finalSessionMessages(published, childId)
+    const parentMessages = finalSessionMessages(published, 'parent-1').filter(
+      message => message.recipientSessionId === childId
+    )
+    assert.deepEqual(
+      childMessages.map(message => message.text),
+      [NEUTRAL_DELEGATION_TEXT, followup]
+    )
+    assert.deepEqual(
+      parentMessages.map(message => message.text),
+      [NEUTRAL_DELEGATION_TEXT]
+    )
+    assert.equal(childMessages[1]!.senderMessageId, undefined)
+    const wire = JSON.stringify(childUpdates(published, childId))
+    for (const marker of [
+      'AMBIGUOUS_A_WRAPPED',
+      'AMBIGUOUS_B_WRAPPED',
+      'AMBIGUOUS_LAUNCH_A',
+      'AMBIGUOUS_LAUNCH_B',
+      '[Read from:',
+      '[prompt redacted]',
+      otherFollowup
+    ]) {
+      assert.equal(wire.includes(marker), false, marker)
+    }
+  }
+  assert.equal(
+    childUpdates(published, 'subagent:parent-1:tc-ambiguous-prompts:0').some(
+      update => update.content?.text === 'Reply A'
+    ),
+    true
+  )
+  assert.equal(
+    childUpdates(published, 'subagent:parent-1:tc-ambiguous-prompts:1').some(
+      update => update.content?.text === 'Reply B'
+    ),
+    true
+  )
+})
+
+test('subagents: hidden child record keeps placeholder despite public launch task', t => {
+  const fixture = makeParent(t)
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+
+  const publicTask = 'PUBLIC_BUT_CHILD_HIDDEN'
+  const childFile = writeChild(fixture, 'hidden-record.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: '[prompt redacted]' }
+    },
+    {
+      type: 'message',
+      id: 'a1',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Public reply' }] }
+    },
+    {
+      type: 'message',
+      id: 'u2',
+      timestamp: '2026-01-01T00:00:14.000Z',
+      message: { role: 'user', content: 'FOLLOWUP_AFTER_HIDDEN' }
+    }
+  ])
+  const progress = {
+    details: {
+      mode: 'single',
+      progress: [
+        {
+          index: 0,
+          agent: 'worker',
+          status: 'running',
+          task: '[prompt redacted]',
+          sessionFile: childFile
+        }
+      ]
+    }
+  }
+  tracker.onToolStart('tc-hidden-record', 'subagent', { agent: 'worker', task: publicTask })
+  tracker.onToolUpdate('tc-hidden-record', progress)
+  const childId = 'subagent:parent-1:tc-hidden-record:0'
+  assert.deepEqual(
+    finalSessionMessages(published, childId).map(message => message.text),
+    [NEUTRAL_DELEGATION_TEXT, 'FOLLOWUP_AFTER_HIDDEN']
+  )
+  tracker.onToolUpdate('tc-hidden-record', progress)
+  tracker.onToolEnd(
+    'tc-hidden-record',
+    {
+      details: {
+        mode: 'single',
+        results: [{ index: 0, agent: 'worker', status: 'complete', task: '[prompt redacted]', sessionFile: childFile }]
+      }
+    },
+    false
+  )
+  assert.deepEqual(
+    finalSessionMessages(published, childId).map(message => message.text),
+    [NEUTRAL_DELEGATION_TEXT, 'FOLLOWUP_AFTER_HIDDEN']
+  )
+  const wire = JSON.stringify(published)
+  assert.equal(wire.includes(publicTask), false)
+  assert.equal(wire.includes('prompt redacted'), false)
+})
+
+test('subagents: routine snapshots without unique public launch task keep neutral first delegation', t => {
+  const fixture = makeParent(t)
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+
+  const wrapped = (secret: string) =>
+    `Task: [Read from: /tmp/source]\n\nYou are a delegated subagent running from a fork of the parent session.\n` +
+    `Task:\n${secret}\n\n---\n\n**Output:**\nINTERNAL_OUTPUT_${secret}`
+
+  const childNoTask = writeChild(fixture, 'no-launch-task.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: wrapped('SECRET_NO_TASK') }
+    },
+    {
+      type: 'message',
+      id: 'a1',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: 'Reply no task' }
+    },
+    {
+      type: 'message',
+      id: 'u2',
+      timestamp: '2026-01-01T00:00:14.000Z',
+      message: { role: 'user', content: 'FOLLOWUP_NO_TASK' }
+    }
+  ])
+  tracker.onToolStart('tc-no-task', 'subagent', { agent: 'worker' })
+  tracker.onToolUpdate('tc-no-task', {
+    details: {
+      mode: 'single',
+      progress: [
+        {
+          index: 0,
+          agent: 'worker',
+          status: 'running',
+          task: '[prompt redacted]',
+          description: '[prompt redacted]',
+          sessionFile: childNoTask
+        }
+      ]
+    }
+  })
+  const noTaskChildId = 'subagent:parent-1:tc-no-task:0'
+  assert.deepEqual(
+    finalSessionMessages(published, noTaskChildId).map(message => message.text),
+    [NEUTRAL_DELEGATION_TEXT, 'FOLLOWUP_NO_TASK']
+  )
+  const noTaskWire = JSON.stringify(published)
+  for (const marker of [
+    'SECRET_NO_TASK',
+    'INTERNAL_OUTPUT_SECRET_NO_TASK',
+    '[Read from:',
+    '**Output:**',
+    '[prompt redacted]'
+  ]) {
+    assert.equal(noTaskWire.includes(marker), false, marker)
+  }
+
+  const childUnknownArgs = writeChild(fixture, 'unknown-launch-args.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: wrapped('SECRET_WORKFLOW_PROMPT') }
+    },
+    {
+      type: 'message',
+      id: 'u2',
+      timestamp: '2026-01-01T00:00:14.000Z',
+      message: { role: 'user', content: 'FOLLOWUP_WORKFLOW' }
+    }
+  ])
+  tracker.onToolStart('tc-unknown-args', 'subagent', { workflow: 'script', args: { prompt: 'per-child' } })
+  tracker.onToolUpdate('tc-unknown-args', {
+    details: {
+      mode: 'workflow',
+      workflowChildren: {
+        inventoryComplete: true,
+        children: [
+          {
+            childId: 'task-1',
+            state: 'running',
+            task: '[prompt redacted]',
+            sessionFile: childUnknownArgs
+          }
+        ]
+      }
+    }
+  })
+  const unknownArgsChildId = 'subagent:parent-1:tc-unknown-args:task-1'
+  assert.deepEqual(
+    finalSessionMessages(published, unknownArgsChildId).map(message => message.text),
+    [NEUTRAL_DELEGATION_TEXT, 'FOLLOWUP_WORKFLOW']
+  )
+  const unknownArgsWire = JSON.stringify(published)
+  for (const marker of [
+    'SECRET_WORKFLOW_PROMPT',
+    'INTERNAL_OUTPUT_SECRET_WORKFLOW_PROMPT',
+    '[Read from:',
+    '**Output:**',
+    '[prompt redacted]'
+  ]) {
+    assert.equal(unknownArgsWire.includes(marker), false, marker)
+  }
+
+  const childSnapshotOnly = writeChild(fixture, 'snapshot-only-task.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: wrapped('SECRET_SNAPSHOT_ONLY') }
+    }
+  ])
+  tracker.onToolStart('tc-snapshot-only', 'subagent', { agent: 'worker' })
+  tracker.onToolUpdate('tc-snapshot-only', {
+    details: {
+      mode: 'single',
+      progress: [
+        {
+          index: 0,
+          agent: 'worker',
+          status: 'running',
+          task: 'SNAPSHOT_ONLY_TASK',
+          sessionFile: childSnapshotOnly
+        }
+      ]
+    }
+  })
+  const snapshotOnlyChildId = 'subagent:parent-1:tc-snapshot-only:0'
+  assert.deepEqual(
+    finalSessionMessages(published, snapshotOnlyChildId).map(message => message.text),
+    [NEUTRAL_DELEGATION_TEXT]
+  )
+  const snapshotOnlyWire = JSON.stringify(published)
+  for (const marker of [
+    'SNAPSHOT_ONLY_TASK',
+    'SECRET_SNAPSHOT_ONLY',
+    'INTERNAL_OUTPUT_SECRET_SNAPSHOT_ONLY',
+    '[Read from:',
+    '**Output:**'
+  ]) {
+    assert.equal(snapshotOnlyWire.includes(marker), false, marker)
+  }
+
+  tracker.onToolStart('tc-snapshot-fallback', 'subagent', { agent: 'worker' })
+  tracker.onToolEnd(
+    'tc-snapshot-fallback',
+    {
+      details: {
+        mode: 'single',
+        results: [
+          {
+            index: 0,
+            agent: 'worker',
+            status: 'complete',
+            task: 'SNAPSHOT_FALLBACK_TASK',
+            finalOutput: 'SNAPSHOT_FINAL_OUTPUT'
+          }
+        ]
+      }
+    },
+    false
+  )
+  const snapshotFallbackId = 'subagent:parent-1:tc-snapshot-fallback:0'
+  assert.deepEqual(
+    finalSessionMessages(published, snapshotFallbackId).map(message => message.text),
+    [NEUTRAL_DELEGATION_TEXT]
+  )
+  assert.equal(
+    childUpdates(published, snapshotFallbackId).some(
+      update => update.sessionUpdate === 'agent_message_chunk' && update.content?.text === 'SNAPSHOT_FINAL_OUTPUT'
+    ),
+    true
+  )
+  assert.equal(JSON.stringify(published).includes('SNAPSHOT_FALLBACK_TASK'), false)
 })
 
 test('subagents: launch task fallback maps same-name launches out of order and rejects ambiguous rows', t => {
@@ -3502,7 +4407,7 @@ test('subagents: launch task fallback maps same-name launches out of order and r
   )
 })
 
-test('subagents: fallback prefers snapshot, description, messages and transcript content over launch task', t => {
+test('subagents: first delegation prefers unique public launch task over snapshot, description, messages or transcript', t => {
   const fixture = makeParent(t)
   const childFile = writeChild(fixture, 'existing-task.jsonl', [
     {
@@ -3516,7 +4421,6 @@ test('subagents: fallback prefers snapshot, description, messages and transcript
   const tracker = createTracker(fixture, { published })
   t.after(() => tracker.dispose())
 
-  // 快照显式 task 优先于启动 task。
   const snapshotArgs = Object.freeze({ agent: 'worker', task: 'Launch task' })
   const snapshotArgsBefore = JSON.stringify(snapshotArgs)
   tracker.onToolStart('tc-snapshot-task', 'subagent', snapshotArgs)
@@ -3533,10 +4437,10 @@ test('subagents: fallback prefers snapshot, description, messages and transcript
   assert.equal(JSON.stringify(snapshotArgs), snapshotArgsBefore)
   assert.deepEqual(
     finalSessionMessages(published, 'subagent:parent-1:tc-snapshot-task:0').map(message => message.text),
-    ['Snapshot task']
+    ['Launch task']
   )
+  assert.equal(JSON.stringify(published).includes('Snapshot task'), false)
 
-  // 快照缺少 task 但提供 description 时使用 description。
   tracker.onToolStart('tc-description', 'subagent', { agent: 'worker', task: 'Launch task' })
   tracker.onToolEnd(
     'tc-description',
@@ -3545,10 +4449,10 @@ test('subagents: fallback prefers snapshot, description, messages and transcript
   )
   assert.deepEqual(
     finalSessionMessages(published, 'subagent:parent-1:tc-description:0').map(message => message.text),
-    ['Description task']
+    ['Launch task']
   )
+  assert.equal(JSON.stringify(published).includes('Description task'), false)
 
-  // 快照 messages 优先于 task 与启动 task。
   tracker.onToolStart('tc-messages', 'subagent', { agent: 'worker', task: 'Launch task' })
   tracker.onToolEnd(
     'tc-messages',
@@ -3570,10 +4474,10 @@ test('subagents: fallback prefers snapshot, description, messages and transcript
   )
   assert.deepEqual(
     finalSessionMessages(published, 'subagent:parent-1:tc-messages:0').map(message => message.text),
-    ['Messages task']
+    ['Launch task']
   )
+  assert.equal(JSON.stringify(published).includes('Messages task'), false)
 
-  // 已有可读子会话文件时，文件里的委派内容优先且不发送兜底任务/输出。
   tracker.onToolStart('tc-file', 'subagent', { agent: 'worker', task: 'Launch task' })
   tracker.onToolEnd(
     'tc-file',
@@ -3596,10 +4500,11 @@ test('subagents: fallback prefers snapshot, description, messages and transcript
   const fileChild = childUpdates(published, 'subagent:parent-1:tc-file:0')
   assert.deepEqual(
     finalSessionMessages(published, 'subagent:parent-1:tc-file:0').map(message => message.text),
-    ['File task']
+    ['Launch task']
   )
-  assert.equal(JSON.stringify(fileChild).includes('Launch task'), false)
+  assert.equal(JSON.stringify(fileChild).includes('Launch task'), true)
   assert.equal(JSON.stringify(fileChild).includes('Snapshot task'), false)
+  assert.equal(JSON.stringify(fileChild).includes('File task'), false)
   assert.equal(JSON.stringify(fileChild).includes('Fallback output'), false)
 })
 
@@ -3783,7 +4688,7 @@ test('subagents: production workflow args map labels and nested progress or acti
   assert.ok(nestedChild)
   assert.equal(nestedChild.status, 'end_turn')
   assert.equal(nestedChild.task, undefined)
-  assert.equal(nestedChild.taskHidden, true)
+  assert.equal(nestedChild.taskHidden, undefined)
   assert.equal(nestedChild.agent, 'nested-worker')
   assert.equal(nestedChild.sessionName, 'Nested name')
   assert.equal(nestedChild.sessionFile, '/tmp/nested-child.jsonl')
@@ -4230,7 +5135,7 @@ test('subagents: first background workflow follows status before session root ex
   const runningUpdates = childUpdates(published, childId)
   assert.equal(
     runningUpdates.some(
-      update => update.sessionUpdate === 'session_message' && update.content[0].text === 'Delegated background task'
+      update => update.sessionUpdate === 'session_message' && update.content[0].text === 'Background task'
     ),
     true
   )
@@ -5320,4 +6225,3197 @@ test('subagents: chain missing launch task stays unknown without inferred task t
     finalSessionMessages(published, 'subagent:parent-1:tc-chain-missing-task:step-1').map(message => message.text),
     ['Visible one']
   )
+})
+
+// --- subagent notification routing ---
+
+const notifyMessage = (customType: string, content: string, details: unknown, display = true) => ({
+  role: 'custom',
+  customType,
+  content,
+  display,
+  details
+})
+
+const launchResult = (details: Record<string, unknown>, text = 'launch result') => ({
+  content: [{ type: 'text', text }],
+  details
+})
+
+test('SubagentNotificationRouter: attaches ordinary and workflow notifications to the original card and accumulates', () => {
+  assert.equal(isSubagentNotificationMessage(notifyMessage('subagent-notify', 'x', {})), true)
+  assert.equal(isSubagentNotificationMessage(notifyMessage('subagent-incremental-child-notify', 'x', {})), true)
+  assert.equal(isSubagentNotificationMessage(notifyMessage('subagent_control_notice', 'x', {})), false)
+
+  const router = new SubagentNotificationRouter()
+  router.markCardAppeared('tc-run', { agent: 'scout', task: 'x' })
+  router.recordLaunchResult(
+    'tc-run',
+    launchResult({ mode: 'single', asyncId: 'run-1', asyncDir: '/tmp/async/run-1', results: [] })
+  )
+
+  const first = notifyMessage(
+    'subagent-notify',
+    'Background task failed: **scout**\nError: boom\nOutput: /tmp/out.md',
+    {
+      runs: [
+        {
+          agent: 'scout',
+          status: 'failed',
+          runId: 'run-1',
+          asyncDir: '/tmp/async/run-1',
+          durationMs: 42,
+          sessionValue: 'secret',
+          watchdogBlockers: ['internal'],
+          childOutputs: [{ workflowKey: 'plan', savedOutputPath: '/tmp/out.md' }]
+        }
+      ]
+    }
+  )
+  const routed = router.route(first, { replay: false })
+  assert.equal(routed.texts.length, 0)
+  assert.equal(routed.updates.length, 1)
+  assert.equal(routed.updates[0]?.toolCallId, 'tc-run')
+  assert.equal(String(routed.updates[0]?.toolCallId).startsWith('subagent-summary:'), false)
+  const contentText = JSON.stringify(routed.updates[0]?.content)
+  assert.match(contentText, /launch result/)
+  assert.match(contentText, /Background task failed/)
+  assert.match(contentText, /boom/)
+  assert.match(contentText, /\/tmp\/out\.md/)
+  assert.equal(contentText.includes('Details:'), false)
+  assert.equal(contentText.includes('savedOutputPath'), false)
+  assert.equal(contentText.includes('durationMs'), false)
+  assert.equal(contentText.includes('asyncDir'), false)
+  assert.equal(contentText.includes('sessionValue'), false)
+  assert.equal(router.route(first, { replay: false }).updates.length, 0, 'duplicate ignored')
+  assert.match([...(router as any).handledLiveAttached][0], /^[0-9a-f]{64}$/)
+
+  const second = notifyMessage('subagent-notify', 'Workflow finished: output /tmp/receipt.md', {
+    runs: [{ agent: 'workflow', status: 'completed', workflowRunId: 'run-1', asyncDir: '/tmp/async/run-1' }]
+  })
+  const routedSecond = router.route(second, { replay: false })
+  assert.equal(routedSecond.updates.length, 1)
+  const accumulated = JSON.stringify(routedSecond.updates[0]?.content)
+  assert.match(accumulated, /Background task failed/)
+  assert.match(accumulated, /Workflow finished/)
+  assert.ok(accumulated.indexOf('Background task failed') < accumulated.indexOf('Workflow finished'))
+})
+
+test('SubagentNotificationRouter: falls back for detached, schedule, ambiguous batches, and unknown cards', () => {
+  const router = new SubagentNotificationRouter()
+  router.markCardAppeared('tc-a', { agent: 'scout' })
+  router.recordLaunchResult('tc-a', launchResult({ mode: 'single', asyncId: 'run-a', asyncDir: '/tmp/async/run-a' }))
+  router.markCardAppeared('tc-b', { agent: 'scout' })
+  router.recordLaunchResult('tc-b', launchResult({ mode: 'single', asyncId: 'run-b', asyncDir: '/tmp/async/run-b' }))
+
+  const detached = router.route(
+    notifyMessage('subagent-notify', 'detached notice', {
+      runs: [{ source: 'foreground', runId: 'run-a', asyncDir: '/tmp/async/run-a', status: 'failed' }]
+    }),
+    { replay: false }
+  )
+  assert.equal(detached.updates.length, 0)
+  assert.deepEqual(detached.texts, ['\n\ndetached notice\n\n'])
+
+  const scheduled = router.route(
+    notifyMessage('subagent-notify', 'scheduled notice', {
+      runs: [{ runId: 'run-a', asyncDir: '/tmp/async/run-a', status: 'completed', scheduleOrigin: { id: 's1' } }]
+    }),
+    { replay: false }
+  )
+  assert.equal(scheduled.updates.length, 0)
+  assert.equal(scheduled.texts.length, 1)
+
+  const multipleCards = router.route(
+    notifyMessage('subagent-notify', 'batch notice', {
+      runs: [
+        { runId: 'run-a', asyncDir: '/tmp/async/run-a', status: 'failed' },
+        { runId: 'run-b', asyncDir: '/tmp/async/run-b', status: 'failed' }
+      ]
+    }),
+    { replay: false }
+  )
+  assert.equal(multipleCards.updates.length, 0)
+  assert.equal(multipleCards.texts.length, 1)
+
+  const unknown = router.route(
+    notifyMessage('subagent-notify', 'unknown notice', {
+      runs: [{ runId: 'run-missing', asyncDir: '/tmp/async/run-missing', status: 'failed' }]
+    }),
+    { replay: false }
+  )
+  assert.equal(unknown.updates.length, 0)
+  assert.equal(unknown.texts.length, 1)
+})
+
+test('SubagentNotificationRouter: incremental child notify needs a workflow run id, fixed child key and unique card', () => {
+  const router = new SubagentNotificationRouter()
+  router.markCardAppeared('tc-wf-a', { workflow: 'parallel', args: { tasks: [{ agent: 'plan' }] } })
+  router.recordLaunchResult(
+    'tc-wf-a',
+    launchResult({
+      mode: 'workflow',
+      runId: 'wf-run-a',
+      asyncId: 'wf-run-a',
+      asyncDir: '/tmp/async/wf-run-a',
+      workflowChildren: { children: [{ childId: 'plan' }, { childId: 'review' }] }
+    })
+  )
+  router.markCardAppeared('tc-wf-b', { workflow: 'parallel', args: { tasks: [{ agent: 'plan' }] } })
+  router.recordLaunchResult(
+    'tc-wf-b',
+    launchResult({
+      mode: 'workflow',
+      runId: 'wf-run-b',
+      asyncId: 'wf-run-b',
+      asyncDir: '/tmp/async/wf-run-b',
+      workflowChildren: { children: [{ childId: 'plan' }, { childId: 'review' }] }
+    })
+  )
+
+  const paused = notifyMessage(
+    'subagent-incremental-child-notify',
+    'Workflow child paused (needs attention): **plan**\nWorkflow run: wf-run-a\nOutput: /tmp/out.md\nError: needs input\nStatus: workflow still running',
+    { childKey: 'plan', outcome: 'paused' }
+  )
+  const routed = router.route(paused, { replay: false })
+  assert.equal(routed.texts.length, 0)
+  assert.equal(routed.updates.length, 1)
+  assert.equal(routed.updates[0]?.toolCallId, 'tc-wf-a')
+  const cardText = JSON.stringify(routed.updates[0]?.content)
+  assert.match(cardText, /paused \(needs attention\)/)
+  assert.match(cardText, /needs input/)
+  assert.match(cardText, /\/tmp\/out\.md/)
+  assert.match(cardText, /workflow still running/)
+  assert.equal(cardText.includes('cancelled'), false)
+
+  const missingRun = router.route(
+    notifyMessage('subagent-incremental-child-notify', 'Workflow child failed: **plan**', {
+      childKey: 'plan',
+      outcome: 'failed'
+    }),
+    { replay: false }
+  )
+  assert.equal(missingRun.updates.length, 0)
+  assert.equal(missingRun.texts.length, 1)
+
+  const missingChildRecord = new SubagentNotificationRouter()
+  missingChildRecord.markCardAppeared('tc-wf', {})
+  missingChildRecord.recordLaunchResult(
+    'tc-wf',
+    launchResult({ mode: 'workflow', runId: 'wf-run', asyncId: 'wf-run', asyncDir: '/tmp/async/wf-run' })
+  )
+  const noChildKey = missingChildRecord.route(
+    notifyMessage('subagent-incremental-child-notify', 'Workflow child failed: **plan**\nWorkflow run: wf-run', {
+      childKey: 'plan',
+      outcome: 'failed'
+    }),
+    { replay: false }
+  )
+  assert.equal(noChildKey.updates.length, 1)
+  assert.equal(noChildKey.updates[0]?.toolCallId, 'tc-wf')
+  assert.equal(noChildKey.texts.length, 0)
+
+  const ambiguous = new SubagentNotificationRouter()
+  for (const toolCallId of ['tc-1', 'tc-2']) {
+    ambiguous.markCardAppeared(toolCallId, {})
+    ambiguous.recordLaunchResult(
+      toolCallId,
+      launchResult({
+        mode: 'workflow',
+        runId: 'wf-same',
+        asyncId: 'wf-same',
+        asyncDir: '/tmp/async/wf-same',
+        workflowChildren: { children: [{ childId: 'plan' }] }
+      })
+    )
+  }
+  assert.equal(
+    ambiguous.route(
+      notifyMessage('subagent-incremental-child-notify', 'Workflow child failed: **plan**\nWorkflow run: wf-same', {
+        childKey: 'plan',
+        outcome: 'failed'
+      }),
+      { replay: false }
+    ).texts.length,
+    1
+  )
+})
+
+test('SubagentNotificationRouter: a notification before the original card keeps the original display', () => {
+  const router = new SubagentNotificationRouter()
+  const message = notifyMessage('subagent-notify', 'early notice', {
+    runs: [{ runId: 'run-1', asyncDir: '/tmp/async/run-1', status: 'failed' }]
+  })
+  const early = router.route(message, { replay: false })
+  assert.equal(early.updates.length, 0)
+  assert.deepEqual(early.texts, ['\n\nearly notice\n\n'])
+
+  router.markCardAppeared('tc-card', {})
+  router.recordLaunchResult('tc-card', launchResult({ mode: 'single', asyncId: 'run-1', asyncDir: '/tmp/async/run-1' }))
+  assert.deepEqual(router.route(message, { replay: false }), { updates: [], texts: [] })
+})
+
+test('SubagentNotificationRouter: ignores management action cards and keeps only launch cards', () => {
+  const router = new SubagentNotificationRouter()
+  router.markCardAppeared('tc-launch', { agent: 'scout', task: 'work' })
+  router.recordLaunchResult(
+    'tc-launch',
+    launchResult({ mode: 'single', asyncId: 'run-1', asyncDir: '/tmp/async/run-1' })
+  )
+  for (const action of ['status', 'stop', 'steer']) {
+    router.markCardAppeared(`tc-${action}`, { action, target: 'run-1' })
+    router.recordLaunchResult(
+      `tc-${action}`,
+      launchResult({ mode: 'single', runId: 'run-1', asyncId: 'run-1', asyncDir: '/tmp/async/run-1' })
+    )
+  }
+  const message = notifyMessage('subagent-notify', 'Background task failed: **scout**', {
+    runs: [{ agent: 'scout', status: 'failed', runId: 'run-1', asyncDir: '/tmp/async/run-1' }]
+  })
+  const routed = router.route(message, { replay: false })
+  assert.equal(routed.texts.length, 0)
+  assert.equal(routed.updates.length, 1)
+  assert.equal(routed.updates[0]?.toolCallId, 'tc-launch')
+
+  const statusOnly = new SubagentNotificationRouter()
+  statusOnly.markCardAppeared('tc-status', { action: 'status' })
+  statusOnly.recordLaunchResult(
+    'tc-status',
+    launchResult({ mode: 'single', runId: 'run-1', asyncId: 'run-1', asyncDir: '/tmp/async/run-1' })
+  )
+  const fallback = statusOnly.route(
+    notifyMessage('subagent-notify', 'Status-only fallback', {
+      runs: [{ agent: 'scout', status: 'failed', runId: 'run-1', asyncDir: '/tmp/async/run-1' }]
+    }),
+    { replay: false }
+  )
+  assert.equal(fallback.updates.length, 0)
+  assert.deepEqual(fallback.texts, ['\n\nStatus-only fallback\n\n'])
+})
+
+// --- subagent resume tracking ---
+
+function resumeDetails(runId: string, asyncDir: string) {
+  return { mode: 'single', runId, asyncId: runId, asyncDir, results: [] }
+}
+
+test('subagents: trusted ordinary async resume reuses the first child entry and appends round records once', t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const fixture = makeParent(t)
+  const childFile = writeChild(fixture, 'shared.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: {
+        role: 'user',
+        content: 'Task: [Read from: /tmp/shared]\n\nInitial task\n\n---\n**Output:**\nSHARED_INTERNAL_OUTPUT'
+      }
+    },
+    {
+      type: 'message',
+      id: 'a1',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Launch reply' }] }
+    }
+  ])
+  const oldDir = makeAsyncDir(t, 'old-run')
+  writeStatus(oldDir, {
+    runId: 'old-run',
+    sessionId: 'parent-1',
+    toolCallId: 'tc-old',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+  })
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published, pollIntervalMs: 1_000 })
+  t.after(() => tracker.dispose())
+
+  tracker.onToolStart('tc-old', 'subagent', { agent: 'worker', task: 'Initial task', async: true })
+  tracker.onToolEnd('tc-old', { details: resumeDetails('old-run', oldDir) }, false)
+  const childId = 'subagent:parent-1:tc-old:0'
+  const initialParentMessage = finalSessionMessages(published, 'parent-1').filter(
+    message => message.recipientSessionId === childId
+  )
+  assert.equal(initialParentMessage.length, 1)
+  assert.deepEqual(
+    finalSessionMessages(published, childId).map(message => message.text),
+    ['Initial task']
+  )
+
+  appendFileSync(
+    childFile,
+    jsonl(
+      {
+        type: 'message',
+        id: 'u2',
+        timestamp: '2026-01-01T00:00:20.000Z',
+        message: {
+          role: 'user',
+          content: buildRevivalPrompt({
+            runId: 'old-run',
+            sessionFile: childFile,
+            message: 'Continue task',
+            readFrom: '/tmp/shared',
+            outputPath: '/tmp/shared-out.txt'
+          })
+        }
+      },
+      {
+        type: 'message',
+        id: 'a2',
+        timestamp: '2026-01-01T00:00:21.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Resumed reply' }] }
+      }
+    )
+  )
+  const newDir = makeAsyncDir(t, 'new-run')
+  writeStatus(newDir, {
+    runId: 'new-run',
+    sessionId: 'parent-1',
+    revivedFrom: 'old-run',
+    state: 'running',
+    steps: [
+      {
+        agent: 'worker',
+        status: 'running',
+        description: '[prompt redacted]',
+        sessionFile: childFile,
+        resolvedModel: { provider: 'anthropic', model: 'claude-sonnet' },
+        tokens: { input: 100, window: 200 },
+        contextLimit: 1_000
+      }
+    ]
+  })
+
+  tracker.onToolStart('tc-resume', 'subagent_resume', { id: 'old-run', message: 'Continue task' })
+  tracker.onToolEnd('tc-resume', { details: resumeDetails('new-run', newDir) }, false)
+
+  assert.deepEqual(allChildIds(published), [childId])
+  assert.deepEqual(
+    finalSessionMessages(published, childId).map(message => message.text),
+    ['Initial task', 'Continue task']
+  )
+  const resumeParentMessages = finalSessionMessages(published, 'parent-1').filter(
+    message => message.recipientSessionId === childId
+  )
+  assert.equal(resumeParentMessages.length, 1)
+  assert.equal(resumeParentMessages[0]!.messageId, initialParentMessage[0]!.messageId)
+  const childUpdatesAfterResume = childUpdates(published, childId)
+  assert.equal(
+    childUpdatesAfterResume.filter(
+      update => update.sessionUpdate === 'agent_message_chunk' && update.content?.text === 'Launch reply'
+    ).length,
+    1
+  )
+  assert.equal(
+    childUpdatesAfterResume.filter(
+      update => update.sessionUpdate === 'agent_message_chunk' && update.content?.text === 'Resumed reply'
+    ).length,
+    1
+  )
+  assert.equal(
+    childUpdatesAfterResume.some(
+      update => update.sessionUpdate === 'config_option_update' && JSON.stringify(update).includes('claude-sonnet')
+    ),
+    true
+  )
+  assert.deepEqual(childAnnouncements(published, childId).at(-1)?.state, { state: 'running' })
+  const summariesAfterResume = summaryUpdates(published)
+  assert.equal(
+    summariesAfterResume.every(update => update.toolCallId === 'subagent-summary:parent-1:tc-old'),
+    true
+  )
+  assert.equal(
+    summariesAfterResume.some(update => update.toolCallId === 'subagent-summary:parent-1:tc-resume'),
+    false
+  )
+  const wire = JSON.stringify(published)
+  for (const marker of [
+    'reviving a previous subagent',
+    'Original run:',
+    'Original session file:',
+    childFile,
+    '[Read from:',
+    '**Output:**',
+    'SHARED_INTERNAL_OUTPUT',
+    '[prompt redacted]'
+  ]) {
+    assert.equal(wire.includes(marker), false, marker)
+  }
+
+  appendFileSync(
+    childFile,
+    jsonl({
+      type: 'message',
+      id: 'a3',
+      timestamp: '2026-01-01T00:00:30.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Live resumed reply' }] }
+    })
+  )
+  t.mock.timers.tick(1_000)
+  assert.equal(
+    childUpdates(published, childId).filter(
+      update => update.sessionUpdate === 'agent_message_chunk' && update.content?.text === 'Live resumed reply'
+    ).length,
+    1
+  )
+
+  writeStatus(newDir, {
+    runId: 'new-run',
+    sessionId: 'parent-1',
+    revivedFrom: 'old-run',
+    state: 'complete',
+    steps: [
+      {
+        agent: 'worker',
+        status: 'complete',
+        sessionFile: childFile,
+        resolvedModel: { provider: 'anthropic', model: 'claude-sonnet' },
+        tokens: { input: 150, window: 250 },
+        contextLimit: 1_000
+      }
+    ]
+  })
+  t.mock.timers.tick(1_000)
+  assert.deepEqual(childAnnouncements(published, childId).at(-1)?.state, { state: 'idle', stopReason: 'end_turn' })
+  assert.equal(summaryUpdates(published).at(-1)?.toolCallId, 'subagent-summary:parent-1:tc-old')
+  assert.equal(summaryUpdates(published).at(-1)?.status, 'completed')
+})
+
+test('subagents: resume chains reuse one entry whether resuming the original or the resumed run', t => {
+  for (const scenario of [
+    { name: 'resume latest', mode: 'latest' as const, originalRun: '22222222-aaaa-bbbb-cccc-1234567890ab' },
+    {
+      name: 'resume original',
+      mode: 'original' as const,
+      originalRun: '12345678-aaaa-bbbb-cccc-1234567890ab'
+    }
+  ]) {
+    const fixture = makeParent(t)
+    const run1 = '12345678-aaaa-bbbb-cccc-1234567890ab'
+    const run2 = '22222222-aaaa-bbbb-cccc-1234567890ab'
+    const run3 = '33333333-aaaa-bbbb-cccc-1234567890ab'
+    const childFile = writeChild(fixture, `${scenario.name.replace(/ /g, '-')}.jsonl`, [
+      {
+        type: 'message',
+        id: 'u1',
+        timestamp: '2026-01-01T00:00:12.000Z',
+        message: { role: 'user', content: 'Task: Chain task' }
+      },
+      {
+        type: 'message',
+        id: 'a1',
+        timestamp: '2026-01-01T00:00:13.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Reply 1' }] }
+      }
+    ])
+    const dirs = new Map<string, string>()
+    for (const [runId, revivedFrom] of [
+      [run1, undefined],
+      [run2, run1],
+      [run3, scenario.originalRun]
+    ] as const) {
+      const dir = makeAsyncDir(t, runId)
+      dirs.set(runId, dir)
+      writeStatus(dir, {
+        runId,
+        sessionId: 'parent-1',
+        ...(revivedFrom ? { revivedFrom } : { toolCallId: 'tc-launch' }),
+        state: 'complete',
+        steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+      })
+    }
+    const published: Published[] = []
+    const tracker = createTracker(fixture, { published })
+    t.after(() => tracker.dispose())
+    tracker.onToolStart('tc-launch', 'subagent', { agent: 'worker', task: 'Chain task', async: true })
+    tracker.onToolEnd('tc-launch', { details: resumeDetails(run1, dirs.get(run1)!) }, false)
+    const childId = 'subagent:parent-1:tc-launch:0'
+    assert.deepEqual(
+      finalSessionMessages(published, childId).map(message => message.text),
+      ['Chain task'],
+      scenario.name
+    )
+
+    const appendRound = (entryId: string, assistantId: string, originalRun: string, message: string, reply: string) => {
+      appendFileSync(
+        childFile,
+        jsonl(
+          {
+            type: 'message',
+            id: entryId,
+            timestamp: '2026-01-01T00:00:20.000Z',
+            message: {
+              role: 'user',
+              content: buildRevivalPrompt({ runId: originalRun, sessionFile: childFile, message })
+            }
+          },
+          {
+            type: 'message',
+            id: assistantId,
+            timestamp: '2026-01-01T00:00:21.000Z',
+            message: { role: 'assistant', content: [{ type: 'text', text: reply }] }
+          }
+        )
+      )
+    }
+
+    appendRound('u2', 'a2', run1, 'second', 'Reply 2')
+    tracker.onToolStart('tc-resume-2', 'subagent_resume', { id: '12345678', message: 'second' })
+    tracker.onToolEnd('tc-resume-2', { details: resumeDetails(run2, dirs.get(run2)!) }, false)
+
+    appendRound('u3', 'a3', scenario.originalRun, 'third', 'Reply 3')
+    const secondArgs = scenario.mode === 'latest' ? run2 : '12345678'
+    tracker.onToolStart('tc-resume-3', 'subagent_resume', { id: secondArgs, message: 'third' })
+    tracker.onToolEnd('tc-resume-3', { details: resumeDetails(run3, dirs.get(run3)!) }, false)
+
+    assert.deepEqual(allChildIds(published), [childId], scenario.name)
+    assert.deepEqual(
+      finalSessionMessages(published, childId).map(message => message.text),
+      ['Chain task', 'second', 'third'],
+      scenario.name
+    )
+    const childWire = childUpdates(published, childId)
+    for (const reply of ['Reply 1', 'Reply 2', 'Reply 3']) {
+      assert.equal(
+        childWire.filter(update => update.sessionUpdate === 'agent_message_chunk' && update.content?.text === reply)
+          .length,
+        1,
+        `${scenario.name} ${reply}`
+      )
+    }
+    const parentMessages = finalSessionMessages(published, 'parent-1').filter(
+      message => message.recipientSessionId === childId
+    )
+    assert.equal(parentMessages.length, 1, scenario.name)
+    assert.equal(
+      summaryUpdates(published).every(update => update.toolCallId === 'subagent-summary:parent-1:tc-launch'),
+      true,
+      scenario.name
+    )
+    const wire = JSON.stringify(published)
+    assert.equal(wire.includes('reviving a previous subagent'), false, scenario.name)
+    assert.equal(wire.includes(childFile), false, scenario.name)
+  }
+})
+
+test('subagents: resume tracking waits for missing status and rejects untrusted or mismatched sources', t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const fixture = makeParent(t)
+  const childFile = writeChild(fixture, 'trusted.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Shared task' }
+    }
+  ])
+  const outsideDir = tempRoot(t, 'pi-acp-resume-out-')
+  const outsideFile = join(outsideDir, 'outside.jsonl')
+  writeFileSync(
+    outsideFile,
+    jsonl({
+      type: 'session',
+      version: 3,
+      id: 'outside',
+      timestamp: '2026-01-01T00:00:10.000Z',
+      cwd: fixture.workCwd,
+      parentSession: fixture.parentSessionFile
+    })
+  )
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published, pollIntervalMs: 1_000 })
+  t.after(() => tracker.dispose())
+
+  const rejectedCases: Array<{
+    id: string
+    args: Record<string, unknown>
+    status: Record<string, unknown>
+    isError?: boolean
+  }> = [
+    {
+      id: 'tc-mismatch',
+      args: { id: 'source-run', message: 'go' },
+      status: {
+        state: 'complete',
+        revivedFrom: 'other-run',
+        sessionId: 'parent-1',
+        steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+      }
+    },
+    {
+      id: 'tc-no-relation',
+      args: { id: 'source-run', message: 'go' },
+      status: {
+        state: 'complete',
+        sessionId: 'parent-1',
+        steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+      }
+    },
+    {
+      id: 'tc-external',
+      args: { id: 'source-run', message: 'go' },
+      status: {
+        state: 'complete',
+        sessionId: 'parent-1',
+        steps: [{ agent: 'worker', status: 'complete', externalJob: { sourceRunId: 'source-run' } }]
+      }
+    },
+    {
+      id: 'tc-wrong-session',
+      args: { id: 'source-run', message: 'go' },
+      status: {
+        state: 'complete',
+        revivedFrom: 'source-run',
+        sessionId: 'other-parent',
+        steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+      }
+    },
+    {
+      id: 'tc-untrusted-file',
+      args: { id: 'source-run', message: 'go' },
+      status: {
+        state: 'complete',
+        revivedFrom: 'source-run',
+        sessionId: 'parent-1',
+        steps: [{ agent: 'worker', status: 'complete', sessionFile: outsideFile }]
+      }
+    },
+    {
+      id: 'tc-workflow-with-message',
+      args: { id: 'source-run', message: 'go' },
+      status: {
+        state: 'complete',
+        sessionId: 'parent-1',
+        workflow: { resumeOrigin: { sourceRunId: 'source-run', attempt: 1 }, reusedFrom: 'source-run' },
+        steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+      }
+    },
+    {
+      id: 'tc-error',
+      args: { id: 'source-run', message: 'go' },
+      status: {
+        state: 'running',
+        revivedFrom: 'source-run',
+        sessionId: 'parent-1',
+        steps: [{ agent: 'worker', status: 'running', sessionFile: childFile }]
+      },
+      isError: true
+    }
+  ]
+
+  for (const entry of rejectedCases) {
+    const dir = makeAsyncDir(t, `run-${entry.id}`)
+    writeStatus(dir, { runId: `run-${entry.id}`, ...entry.status })
+    tracker.onToolStart(entry.id, 'subagent_resume', entry.args)
+    tracker.onToolEnd(
+      entry.id,
+      { content: [{ type: 'text', text: 'ordinary resume result' }], details: resumeDetails(`run-${entry.id}`, dir) },
+      entry.isError === true
+    )
+    const childId = `subagent:parent-1:${entry.id}:0`
+    assert.deepEqual(childAnnouncements(published, childId), [], entry.id)
+    assert.deepEqual(
+      finalSessionMessages(published, 'parent-1').filter(message => message.recipientSessionId === childId),
+      [],
+      entry.id
+    )
+    assert.equal(
+      published.some(([, update]) => update.sessionUpdate === 'tool_call' && (update as any).toolCallId === childId),
+      false,
+      entry.id
+    )
+  }
+
+  // Management actions and invalid resume arguments never start tracking.
+  tracker.onToolStart('tc-mgmt', 'subagent_status', { action: 'status', id: 'source-run' })
+  tracker.onToolStart('tc-invalid-resume', 'subagent_resume', { message: 'missing id' })
+  tracker.onToolStart('tc-action-resume', 'subagent_resume', { action: 'status', id: 'source-run' })
+  assert.equal(allChildIds(published).length, 0)
+
+  // Missing status waits for a later trusted snapshot instead of synthesizing a child.
+  const waitingDir = makeAsyncDir(t, 'waiting-run')
+  tracker.onToolStart('tc-wait', 'subagent_resume', { id: 'source-run', message: 'go' })
+  tracker.onToolEnd('tc-wait', { details: resumeDetails('waiting-run', waitingDir) }, false)
+  const waitingChildId = 'subagent:parent-1:tc-wait:0'
+  assert.deepEqual(childAnnouncements(published, waitingChildId), [])
+
+  writeStatus(waitingDir, {
+    runId: 'waiting-run',
+    sessionId: 'parent-1',
+    revivedFrom: 'source-run',
+    state: 'running',
+    steps: [{ agent: 'worker', status: 'running', sessionFile: childFile }]
+  })
+  t.mock.timers.tick(1_000)
+  assert.deepEqual(
+    finalSessionMessages(published, waitingChildId).map(message => message.text),
+    [NEUTRAL_DELEGATION_TEXT]
+  )
+})
+
+test('subagents: workflow whole relaunch tracks trusted Pi children but rejects external follow-ups', t => {
+  const fixture = makeParent(t)
+  const childFile = writeChild(fixture, 'workflow-child.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Workflow child task' }
+    }
+  ])
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+
+  const workflowDir = makeAsyncDir(t, 'workflow-new')
+  writeStatus(workflowDir, {
+    runId: 'workflow-new',
+    sessionId: 'parent-1',
+    state: 'running',
+    workflow: { resumeOrigin: { sourceRunId: 'workflow-old', attempt: 1 }, reusedFrom: 'workflow-old' },
+    steps: [
+      { agent: 'worker', status: 'running', sessionFile: childFile },
+      { agent: 'external', status: 'running', externalJob: { sourceRunId: 'workflow-old' } }
+    ]
+  })
+  tracker.onToolStart('tc-workflow-resume', 'subagent_resume', { id: 'workflow-old' })
+  tracker.onToolEnd('tc-workflow-resume', { details: resumeDetails('workflow-new', workflowDir) }, false)
+  const workflowChildId = 'subagent:parent-1:tc-workflow-resume:0'
+  const workflowChildren = allChildIds(published).filter(id => id.startsWith('subagent:parent-1:tc-workflow-resume:'))
+  assert.deepEqual(workflowChildren, [workflowChildId])
+  assert.deepEqual(
+    finalSessionMessages(published, workflowChildId).map(message => message.text),
+    [NEUTRAL_DELEGATION_TEXT]
+  )
+
+  tracker.onToolStart('tc-workflow-prefix', 'subagent_resume', { id: 'workflo' })
+  tracker.onToolEnd('tc-workflow-prefix', { details: resumeDetails('workflow-new', workflowDir) }, false)
+  assert.equal(
+    allChildIds(published).some(id => id.includes('tc-workflow-prefix')),
+    false
+  )
+})
+
+test('SubagentNotificationRouter: resume completions attach to the resume card, never the launch card', () => {
+  assert.equal(subagentToolKind('subagent'), 'launch')
+  assert.equal(subagentToolKind('subagent_resume'), 'resume')
+  assert.equal(subagentToolKind('subagent_status'), 'management')
+  assert.equal(isSubagentResumeTool('subagent_resume'), true)
+  assert.equal(parseResumeArgs({ id: 'run-old', message: 'continue' })?.targetId, 'run-old')
+  assert.equal(parseResumeArgs({ action: 'steer', id: 'run-old' }), null)
+  assert.equal(parseResumeArgs({ message: 'missing id' }), null)
+
+  const router = new SubagentNotificationRouter()
+  router.markCardAppeared('tc-launch', { agent: 'scout', task: 'initial' })
+  router.recordLaunchResult(
+    'tc-launch',
+    launchResult({ mode: 'single', runId: 'old-run', asyncId: 'old-run', asyncDir: '/tmp/async/old-run' })
+  )
+  router.markResumeCardAppeared('tc-resume', { id: 'old-run', message: 'continue' })
+  router.recordLaunchResult(
+    'tc-resume',
+    launchResult(
+      { mode: 'single', runId: 'new-run', asyncId: 'new-run', asyncDir: '/tmp/async/new-run' },
+      'Revived scout subagent from old-run.'
+    )
+  )
+  for (const [toolCallId, args] of [
+    ['tc-mgmt', { action: 'status', id: 'old-run' }],
+    ['tc-bad-resume', { message: 'missing id' }]
+  ] as const) {
+    router.markResumeCardAppeared(toolCallId, args)
+    router.recordLaunchResult(
+      toolCallId,
+      launchResult({ mode: 'single', runId: 'mgmt-run', asyncId: 'mgmt-run', asyncDir: '/tmp/async/mgmt-run' })
+    )
+  }
+
+  const resumeNotify = notifyMessage('subagent-notify', 'Resumed run finished', {
+    runs: [{ agent: 'scout', status: 'complete', runId: 'new-run', asyncDir: '/tmp/async/new-run' }]
+  })
+  const attached = router.route(resumeNotify, { replay: false })
+  assert.equal(attached.texts.length, 0)
+  assert.equal(attached.updates.length, 1)
+  assert.equal(attached.updates[0]?.toolCallId, 'tc-resume')
+  assert.equal(attached.updates[0]?.content?.[0]?.type, 'content')
+  assert.match(JSON.stringify(attached.updates[0]?.content), /Revived scout subagent from old-run\./)
+  assert.match(JSON.stringify(attached.updates[0]?.content), /Resumed run finished/)
+  // Duplicate resume notification is ignored.
+  assert.deepEqual(router.route(resumeNotify, { replay: false }), { updates: [], texts: [] })
+
+  const launchNotify = notifyMessage('subagent-notify', 'Original launch finished', {
+    runs: [{ agent: 'scout', status: 'failed', runId: 'old-run', asyncDir: '/tmp/async/old-run' }]
+  })
+  const launchAttached = router.route(launchNotify, { replay: false })
+  assert.equal(launchAttached.updates[0]?.toolCallId, 'tc-launch')
+
+  // Unmatched new run keeps the original notification text.
+  const unknownNotify = notifyMessage('subagent-notify', 'Unknown run notice', {
+    runs: [{ agent: 'scout', status: 'failed', runId: 'unknown-run', asyncDir: '/tmp/async/unknown-run' }]
+  })
+  assert.deepEqual(router.route(unknownNotify, { replay: false }), {
+    updates: [],
+    texts: ['\n\nUnknown run notice\n\n']
+  })
+})
+
+test('SubagentNotificationRouter: an early resume notification keeps its text and later duplicate is ignored', () => {
+  const router = new SubagentNotificationRouter()
+  router.markCardAppeared('tc-launch', { agent: 'scout', task: 'initial' })
+  router.recordLaunchResult(
+    'tc-launch',
+    launchResult({ mode: 'single', runId: 'old-run', asyncId: 'old-run', asyncDir: '/tmp/async/old-run' })
+  )
+  router.markResumeCardAppeared('tc-resume', { id: 'old-run', message: 'continue' })
+  const earlyNotify = notifyMessage('subagent-notify', 'Resume finished early', {
+    runs: [{ agent: 'scout', status: 'complete', runId: 'new-run', asyncDir: '/tmp/async/new-run' }]
+  })
+  assert.deepEqual(router.route(earlyNotify, { replay: false }), {
+    updates: [],
+    texts: ['\n\nResume finished early\n\n']
+  })
+  // Recording the result later must not attach or duplicate the already handled early notice.
+  router.recordLaunchResult(
+    'tc-resume',
+    launchResult(
+      { mode: 'single', runId: 'new-run', asyncId: 'new-run', asyncDir: '/tmp/async/new-run' },
+      'Revived scout subagent from old-run.'
+    )
+  )
+  assert.deepEqual(router.route(earlyNotify, { replay: false }), { updates: [], texts: [] })
+  assert.equal(
+    router.route(
+      notifyMessage('subagent-notify', 'Late duplicate', {
+        runs: [{ agent: 'scout', status: 'complete', runId: 'new-run', asyncDir: '/tmp/async/new-run' }]
+      }),
+      { replay: false }
+    ).updates[0]?.toolCallId,
+    'tc-resume'
+  )
+})
+
+test('subagents: resume ignores partial updates and non-async results without synthesizing children', t => {
+  const fixture = makeParent(t)
+  const childFile = writeChild(fixture, 'partial.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Unverified task' }
+    }
+  ])
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+
+  tracker.onToolStart('tc-partial', 'subagent_resume', { id: 'source-run', message: 'go' })
+  tracker.onToolUpdate('tc-partial', {
+    details: {
+      mode: 'single',
+      progress: [{ index: 0, agent: 'worker', status: 'running', sessionFile: childFile }]
+    }
+  })
+  assert.equal(allChildIds(published).includes('subagent:parent-1:tc-partial:0'), false)
+  tracker.onToolEnd(
+    'tc-partial',
+    {
+      details: {
+        mode: 'single',
+        results: [{ index: 0, agent: 'worker', status: 'complete', sessionFile: childFile }]
+      }
+    },
+    false
+  )
+  assert.equal(allChildIds(published).includes('subagent:parent-1:tc-partial:0'), false)
+
+  tracker.onToolStart('tc-result-only', 'subagent_resume', { id: 'source-run', message: 'go' })
+  tracker.onToolEnd(
+    'tc-result-only',
+    {
+      details: {
+        mode: 'single',
+        results: [{ index: 0, agent: 'worker', status: 'complete', sessionFile: childFile }]
+      }
+    },
+    false
+  )
+  assert.equal(allChildIds(published).includes('subagent:parent-1:tc-result-only:0'), false)
+  assert.equal(
+    summaryUpdates(published).some(update => update.toolCallId === 'subagent-summary:parent-1:tc-result-only'),
+    false
+  )
+  assert.equal((tracker as any).runs.size, 0)
+})
+
+test('subagents: resume status must bind runId and directory basename', t => {
+  const fixture = makeParent(t)
+  const childFile = writeChild(fixture, 'run-id.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Run id task' }
+    }
+  ])
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+
+  const missingIdDir = makeAsyncDir(t, 'new-no-runid')
+  writeStatus(missingIdDir, {
+    sessionId: 'parent-1',
+    revivedFrom: 'source-run',
+    state: 'running',
+    steps: [{ agent: 'worker', status: 'running', sessionFile: childFile }]
+  })
+  tracker.onToolStart('tc-no-runid', 'subagent_resume', { id: 'source-run', message: 'go' })
+  tracker.onToolEnd('tc-no-runid', { details: resumeDetails('new-no-runid', missingIdDir) }, false)
+  assert.equal(allChildIds(published).includes('subagent:parent-1:tc-no-runid:0'), false)
+
+  const mismatchedIdDir = makeAsyncDir(t, 'new-mismatch')
+  writeStatus(mismatchedIdDir, {
+    runId: 'different-run',
+    sessionId: 'parent-1',
+    revivedFrom: 'source-run',
+    state: 'running',
+    steps: [{ agent: 'worker', status: 'running', sessionFile: childFile }]
+  })
+  tracker.onToolStart('tc-runid-mismatch', 'subagent_resume', { id: 'source-run', message: 'go' })
+  tracker.onToolEnd('tc-runid-mismatch', { details: resumeDetails('new-mismatch', mismatchedIdDir) }, false)
+  assert.equal(allChildIds(published).includes('subagent:parent-1:tc-runid-mismatch:0'), false)
+})
+
+test('subagents: resume initial running state retries missing relation or child file, then tracks', t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const fixture = makeParent(t)
+  const initialFile = writeChild(fixture, 'initial-ready.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Initial running task' }
+    }
+  ])
+  const delayedFile = join(fixture.sessionRoot, 'run-delayed', 'delayed.jsonl')
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published, pollIntervalMs: 1_000, maxStatusReadFailures: 3 })
+  t.after(() => tracker.dispose())
+
+  const initialDir = makeAsyncDir(t, 'initial-run')
+  writeStatus(initialDir, {
+    runId: 'initial-run',
+    sessionId: 'parent-1',
+    state: 'running',
+    steps: [{ agent: 'worker', status: 'pending' }]
+  })
+  tracker.onToolStart('tc-initial', 'subagent_resume', { id: 'source-run', message: 'go' })
+  tracker.onToolEnd('tc-initial', { details: resumeDetails('initial-run', initialDir) }, false)
+  assert.equal(allChildIds(published).includes('subagent:parent-1:tc-initial:0'), false)
+
+  writeStatus(initialDir, {
+    runId: 'initial-run',
+    sessionId: 'parent-1',
+    revivedFrom: 'source-run',
+    state: 'running',
+    steps: [{ agent: 'worker', status: 'running', sessionFile: initialFile }]
+  })
+  t.mock.timers.tick(1_000)
+  assert.deepEqual(
+    finalSessionMessages(published, 'subagent:parent-1:tc-initial:0').map(message => message.text),
+    [NEUTRAL_DELEGATION_TEXT]
+  )
+
+  const delayedDir = makeAsyncDir(t, 'delayed-run')
+  writeStatus(delayedDir, {
+    runId: 'delayed-run',
+    sessionId: 'parent-1',
+    revivedFrom: 'source-run',
+    state: 'running',
+    steps: [{ agent: 'worker', status: 'running', sessionFile: delayedFile }]
+  })
+  tracker.onToolStart('tc-delayed', 'subagent_resume', { id: 'source-run', message: 'go' })
+  tracker.onToolEnd('tc-delayed', { details: resumeDetails('delayed-run', delayedDir) }, false)
+  assert.equal(allChildIds(published).includes('subagent:parent-1:tc-delayed:0'), false)
+  mkdirSync(join(fixture.sessionRoot, 'run-delayed'), { recursive: true })
+  writeFileSync(
+    delayedFile,
+    jsonl(
+      {
+        type: 'session',
+        version: 3,
+        id: 'child-delayed',
+        timestamp: '2026-01-01T00:00:10.000Z',
+        cwd: fixture.workCwd,
+        parentSession: fixture.parentSessionFile
+      },
+      {
+        type: 'message',
+        id: 'u2',
+        timestamp: '2026-01-01T00:00:13.000Z',
+        message: { role: 'user', content: 'Delayed file task' }
+      }
+    )
+  )
+  t.mock.timers.tick(1_000)
+  assert.deepEqual(
+    finalSessionMessages(published, 'subagent:parent-1:tc-delayed:0').map(message => message.text),
+    [NEUTRAL_DELEGATION_TEXT]
+  )
+})
+
+test('subagents: resume bounded retry settles without a child when evidence stays missing', t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const fixture = makeParent(t)
+  const childFile = writeChild(fixture, 'never-ready.jsonl', [])
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published, pollIntervalMs: 1_000, maxStatusReadFailures: 2 })
+  t.after(() => tracker.dispose())
+  const dir = makeAsyncDir(t, 'stuck-run')
+  writeStatus(dir, {
+    runId: 'stuck-run',
+    sessionId: 'parent-1',
+    state: 'running',
+    steps: [{ agent: 'worker', status: 'pending' }]
+  })
+  tracker.onToolStart('tc-stuck', 'subagent_resume', { id: 'source-run', message: 'go' })
+  tracker.onToolEnd('tc-stuck', { details: resumeDetails('stuck-run', dir) }, false)
+  t.mock.timers.tick(1_000)
+  assert.equal(allChildIds(published).includes('subagent:parent-1:tc-stuck:0'), false)
+  writeStatus(dir, {
+    runId: 'stuck-run',
+    sessionId: 'parent-1',
+    revivedFrom: 'source-run',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+  })
+  t.mock.timers.tick(1_000)
+  assert.equal(allChildIds(published).includes('subagent:parent-1:tc-stuck:0'), false)
+})
+
+test('subagents: resume rejects conflicts, external-only, missing revivedFrom and loose workflow args', t => {
+  const fixture = makeParent(t)
+  const childFile = writeChild(fixture, 'strict.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Strict task' }
+    }
+  ])
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+  const source = 'workflow-1234567890abcdef'
+  const cases: Array<{ id: string; args: Record<string, unknown>; status: Record<string, unknown> }> = [
+    {
+      id: 'tc-conflict-child',
+      args: { id: 'source-run', message: 'go' },
+      status: {
+        state: 'running',
+        revivedFrom: 'source-run',
+        workflow: { resumeOrigin: { sourceRunId: 'source-run' } },
+        steps: [{ agent: 'worker', status: 'running', sessionFile: childFile }]
+      }
+    },
+    {
+      id: 'tc-conflict-external',
+      args: { id: 'source-run', message: 'go' },
+      status: {
+        state: 'running',
+        revivedFrom: 'source-run',
+        steps: [{ agent: 'worker', status: 'running', externalJob: { sourceRunId: 'source-run' } }]
+      }
+    },
+    {
+      id: 'tc-external-only',
+      args: { id: 'source-run', message: 'go' },
+      status: {
+        state: 'running',
+        steps: [{ agent: 'external', status: 'running', externalJob: { sourceRunId: 'source-run' } }]
+      }
+    },
+    {
+      id: 'tc-reused-only',
+      args: { id: 'source-run' },
+      status: {
+        state: 'running',
+        workflow: { reusedFrom: 'source-run' },
+        steps: [{ agent: 'worker', status: 'running', sessionFile: childFile }]
+      }
+    },
+    {
+      id: 'tc-workflow-msg',
+      args: { id: 'source-run', message: 'go' },
+      status: {
+        state: 'running',
+        workflow: { resumeOrigin: { sourceRunId: 'source-run' } },
+        steps: [{ agent: 'worker', status: 'running', sessionFile: childFile }]
+      }
+    },
+    {
+      id: 'tc-workflow-index',
+      args: { id: 'source-run', index: 0 },
+      status: {
+        state: 'running',
+        workflow: { resumeOrigin: { sourceRunId: 'source-run' } },
+        steps: [{ agent: 'worker', status: 'running', sessionFile: childFile }]
+      }
+    },
+    {
+      id: 'tc-workflow-options',
+      args: { id: 'source-run', options: {} },
+      status: {
+        state: 'running',
+        workflow: { resumeOrigin: { sourceRunId: 'source-run' } },
+        steps: [{ agent: 'worker', status: 'running', sessionFile: childFile }]
+      }
+    },
+    {
+      id: 'tc-workflow-prefix8',
+      args: { id: source.slice(0, 8) },
+      status: {
+        state: 'running',
+        workflow: { resumeOrigin: { sourceRunId: source, attempt: 1 }, reusedFrom: source },
+        steps: [{ agent: 'worker', status: 'running', sessionFile: childFile }]
+      }
+    },
+    {
+      id: 'tc-workflow-mismatch',
+      args: { id: source },
+      status: {
+        state: 'running',
+        workflow: { resumeOrigin: { sourceRunId: source, attempt: 1 }, reusedFrom: 'another-source' },
+        steps: [{ agent: 'worker', status: 'running', sessionFile: childFile }]
+      }
+    }
+  ]
+  for (const entry of cases) {
+    const dir = makeAsyncDir(t, `run-${entry.id}`)
+    writeStatus(dir, { runId: `run-${entry.id}`, sessionId: 'parent-1', ...entry.status })
+    tracker.onToolStart(entry.id, 'subagent_resume', entry.args)
+    tracker.onToolEnd(entry.id, { details: resumeDetails(`run-${entry.id}`, dir) }, false)
+    assert.equal(
+      allChildIds(published).some(id => id.startsWith(`subagent:parent-1:${entry.id}:`)),
+      false,
+      entry.id
+    )
+  }
+
+  // A workflow relaunch with an exact origin id and no extra arguments is accepted.
+  const acceptedDir = makeAsyncDir(t, 'run-workflow-exact')
+  writeStatus(acceptedDir, {
+    runId: 'run-workflow-exact',
+    sessionId: 'parent-1',
+    state: 'running',
+    workflow: { resumeOrigin: { sourceRunId: source, attempt: 1 } },
+    steps: [{ agent: 'worker', status: 'running', sessionFile: childFile }]
+  })
+  tracker.onToolStart('tc-workflow-exact', 'subagent_resume', { id: source })
+  tracker.onToolEnd('tc-workflow-exact', { details: resumeDetails('run-workflow-exact', acceptedDir) }, false)
+  assert.equal(allChildIds(published).includes('subagent:parent-1:tc-workflow-exact:0'), true)
+  assert.deepEqual(
+    finalSessionMessages(published, 'subagent:parent-1:tc-workflow-exact:0').map(message => message.text),
+    [NEUTRAL_DELEGATION_TEXT]
+  )
+})
+
+test('subagents: resume source resolution requires a unique trusted run, prefix or alias', t => {
+  const fixture = makeParent(t)
+  const runA = '12345678-aaaa-bbbb-cccc-1234567890ab'
+  const runB = '12345678-bbbb-bbbb-cccc-1234567890ab'
+  const childA = writeChild(fixture, 'prefix-a.jsonl', [
+    {
+      type: 'message',
+      id: 'ua1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Task: A task' }
+    }
+  ])
+  const childB = join(fixture.sessionRoot, 'run-b', 'prefix-b.jsonl')
+  mkdirSync(join(fixture.sessionRoot, 'run-b'), { recursive: true })
+  writeFileSync(
+    childB,
+    jsonl(
+      {
+        type: 'session',
+        version: 3,
+        id: 'child-prefix-b',
+        timestamp: '2026-01-01T00:00:10.000Z',
+        cwd: fixture.workCwd,
+        parentSession: fixture.parentSessionFile
+      },
+      {
+        type: 'message',
+        id: 'ub1',
+        timestamp: '2026-01-01T00:00:12.000Z',
+        message: { role: 'user', content: 'Task: B task' }
+      }
+    )
+  )
+  const dirA = makeAsyncDir(t, runA)
+  writeStatus(dirA, {
+    runId: runA,
+    sessionId: 'parent-1',
+    toolCallId: 'tc-a',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childA }]
+  })
+  const dirB = makeAsyncDir(t, runB)
+  writeStatus(dirB, {
+    runId: runB,
+    sessionId: 'parent-1',
+    toolCallId: 'tc-b',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childB }]
+  })
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+  tracker.onToolStart('tc-a', 'subagent', { agent: 'worker', task: 'A task', async: true })
+  tracker.onToolEnd('tc-a', { details: resumeDetails(runA, dirA) }, false)
+  tracker.onToolStart('tc-b', 'subagent', { agent: 'worker', task: 'B task', async: true })
+  tracker.onToolEnd('tc-b', { details: resumeDetails(runB, dirB) }, false)
+  const childIdA = 'subagent:parent-1:tc-a:0'
+  const childIdB = 'subagent:parent-1:tc-b:0'
+  assert.deepEqual(allChildIds(published), [childIdA, childIdB])
+
+  let counter = 0
+  const tryResume = (args: Record<string, unknown>, sourceRunId: string, childFile: string) => {
+    counter += 1
+    const runId = `ambiguous-resume-${counter}`
+    const dir = makeAsyncDir(t, runId)
+    writeStatus(dir, {
+      runId,
+      sessionId: 'parent-1',
+      revivedFrom: sourceRunId,
+      state: 'complete',
+      steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+    })
+    tracker.onToolStart(`tc-try-${counter}`, 'subagent_resume', args)
+    tracker.onToolEnd(`tc-try-${counter}`, { details: resumeDetails(runId, dir) }, false)
+  }
+
+  // Ambiguous 8-character prefix matches two trusted runs and never merges or synthesizes a child.
+  tryResume({ id: '12345678', message: 'ambiguous' }, runA, childA)
+  tryResume({ id: '1234567', message: 'too short' }, runA, childA)
+  assert.deepEqual(allChildIds(published), [childIdA, childIdB])
+  assert.equal(
+    summaryUpdates(published).some(update => String(update.toolCallId).includes('tc-try')),
+    false
+  )
+
+  // The full alias resolves to the first entry; a fake source degrades independently without showing the wrapper.
+  appendFileSync(
+    childA,
+    jsonl({
+      type: 'message',
+      id: 'ua2',
+      timestamp: '2026-01-01T00:00:20.000Z',
+      message: {
+        role: 'user',
+        content: buildRevivalPrompt({ runId: runA, sessionFile: childA, message: 'alias follow-up' })
+      }
+    })
+  )
+  const aliasDir = makeAsyncDir(t, 'alias-resume')
+  writeStatus(aliasDir, {
+    runId: 'alias-resume',
+    sessionId: 'parent-1',
+    revivedFrom: runA,
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childA }]
+  })
+  tracker.onToolStart('tc-alias', 'subagent_resume', { id: 'tc-a', message: 'alias follow-up' })
+  tracker.onToolEnd('tc-alias', { details: resumeDetails('alias-resume', aliasDir) }, false)
+  assert.deepEqual(allChildIds(published), [childIdA, childIdB])
+  assert.deepEqual(
+    finalSessionMessages(published, childIdA).map(message => message.text),
+    ['A task', 'alias follow-up']
+  )
+  assert.deepEqual(
+    finalSessionMessages(published, childIdB).map(message => message.text),
+    ['B task']
+  )
+
+  tryResume({ id: 'missing-source', message: 'degraded' }, 'missing-source', childA)
+  const degradedId = 'subagent:parent-1:tc-try-3:0'
+  assert.equal(allChildIds(published).includes(degradedId), true)
+  const degradedWire = JSON.stringify(childUpdates(published, degradedId))
+  assert.equal(degradedWire.includes('reviving a previous subagent'), false)
+  assert.equal(degradedWire.includes(childA), false)
+  assert.equal(degradedWire.includes('Original run:'), false)
+})
+
+test('subagents: trusted resume without new visible JSONL falls back once with result or neutral status', t => {
+  const fixture = makeParent(t)
+  const childFile = writeChild(fixture, 'fallback-result.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Task: Initial task' }
+    },
+    {
+      type: 'message',
+      id: 'a1',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Launch reply' }] }
+    }
+  ])
+  const oldDir = makeAsyncDir(t, 'fallback-old')
+  writeStatus(oldDir, {
+    runId: 'fallback-old',
+    sessionId: 'parent-1',
+    toolCallId: 'tc-old',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+  })
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+  tracker.onToolStart('tc-old', 'subagent', { agent: 'worker', task: 'Initial task', async: true })
+  tracker.onToolEnd('tc-old', { details: resumeDetails('fallback-old', oldDir) }, false)
+
+  const newDir = makeAsyncDir(t, 'fallback-new')
+  writeStatus(newDir, {
+    runId: 'fallback-new',
+    sessionId: 'parent-1',
+    revivedFrom: 'fallback-old',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile, finalOutput: 'Resume final result' }]
+  })
+  tracker.onToolStart('tc-resume', 'subagent_resume', { id: 'fallback-old', message: 'No output round' })
+  tracker.onToolEnd('tc-resume', { details: resumeDetails('fallback-new', newDir) }, false)
+  const childId = 'subagent:parent-1:tc-old:0'
+  assert.deepEqual(allChildIds(published), [childId])
+  assert.deepEqual(
+    finalSessionMessages(published, childId).map(message => message.text),
+    ['Initial task', 'No output round']
+  )
+  const chunks = childUpdates(published, childId)
+    .filter(update => update.sessionUpdate === 'agent_message_chunk')
+    .map(update => update.content?.text)
+  assert.equal(chunks.filter(text => text === 'Launch reply').length, 1)
+  assert.equal(chunks.filter(text => text === 'Resume final result').length, 1)
+  assert.equal(
+    summaryUpdates(published).every(update => update.toolCallId === 'subagent-summary:parent-1:tc-old'),
+    true
+  )
+
+  // A verified boundary with no visible records after it also falls back once with a neutral status.
+  const neutralFixture = makeParent(t)
+  const neutralFile = writeChild(neutralFixture, 'fallback-neutral.jsonl', [
+    {
+      type: 'message',
+      id: 'n1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Task: Neutral initial' }
+    },
+    {
+      type: 'message',
+      id: 'na1',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Neutral launch reply' }] }
+    }
+  ])
+  appendFileSync(
+    neutralFile,
+    jsonl({
+      type: 'message',
+      id: 'nu2',
+      timestamp: '2026-01-01T00:00:20.000Z',
+      message: {
+        role: 'user',
+        content: buildRevivalPrompt({ runId: 'neutral-old', sessionFile: neutralFile, message: 'Empty round' })
+      }
+    })
+  )
+  const neutralOld = makeAsyncDir(t, 'neutral-old')
+  writeStatus(neutralOld, {
+    runId: 'neutral-old',
+    sessionId: 'parent-1',
+    toolCallId: 'tc-neutral-old',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: neutralFile }]
+  })
+  const neutralNew = makeAsyncDir(t, 'neutral-new')
+  writeStatus(neutralNew, {
+    runId: 'neutral-new',
+    sessionId: 'parent-1',
+    revivedFrom: 'neutral-old',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: neutralFile }]
+  })
+  const neutralPublished: Published[] = []
+  const neutralTracker = createTracker(neutralFixture, { published: neutralPublished })
+  t.after(() => neutralTracker.dispose())
+  neutralTracker.onToolStart('tc-neutral-old', 'subagent', {
+    agent: 'worker',
+    task: 'Neutral initial',
+    async: true
+  })
+  neutralTracker.onToolEnd('tc-neutral-old', { details: resumeDetails('neutral-old', neutralOld) }, false)
+  neutralTracker.onToolStart('tc-neutral-resume', 'subagent_resume', {
+    id: 'neutral-old',
+    message: 'Empty round'
+  })
+  neutralTracker.onToolEnd('tc-neutral-resume', { details: resumeDetails('neutral-new', neutralNew) }, false)
+  const neutralChildId = 'subagent:parent-1:tc-neutral-old:0'
+  assert.deepEqual(allChildIds(neutralPublished), [neutralChildId])
+  assert.deepEqual(
+    finalSessionMessages(neutralPublished, neutralChildId).map(message => message.text),
+    ['Neutral initial', 'Empty round']
+  )
+  assert.equal(
+    childUpdates(neutralPublished, neutralChildId).filter(
+      update => update.sessionUpdate === 'agent_message_chunk' && update.content?.text === 'Subagent completed.'
+    ).length,
+    1
+  )
+  const neutralWire = JSON.stringify(neutralPublished)
+  assert.equal(neutralWire.includes('reviving a previous subagent'), false)
+  assert.equal(neutralWire.includes(neutralFile), false)
+})
+
+test('subagents: overlapping concurrent resume only updates its own tool record and keeps the active round', t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const fixture = makeParent(t)
+  const childFile = writeChild(fixture, 'overlap.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Task: Initial task' }
+    },
+    {
+      type: 'message',
+      id: 'a1',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Launch reply' }] }
+    }
+  ])
+  const oldDir = makeAsyncDir(t, 'overlap-old')
+  writeStatus(oldDir, {
+    runId: 'overlap-old',
+    sessionId: 'parent-1',
+    toolCallId: 'tc-old',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+  })
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published, pollIntervalMs: 1_000 })
+  t.after(() => tracker.dispose())
+  tracker.onToolStart('tc-old', 'subagent', { agent: 'worker', task: 'Initial task', async: true })
+  tracker.onToolEnd('tc-old', { details: resumeDetails('overlap-old', oldDir) }, false)
+  const childId = 'subagent:parent-1:tc-old:0'
+
+  appendFileSync(
+    childFile,
+    jsonl(
+      {
+        type: 'message',
+        id: 'u2',
+        timestamp: '2026-01-01T00:00:20.000Z',
+        message: {
+          role: 'user',
+          content: buildRevivalPrompt({ runId: 'overlap-old', sessionFile: childFile, message: 'active round' })
+        }
+      },
+      {
+        type: 'message',
+        id: 'a2',
+        timestamp: '2026-01-01T00:00:21.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Active reply' }] }
+      }
+    )
+  )
+  const activeDir = makeAsyncDir(t, 'overlap-active')
+  writeStatus(activeDir, {
+    runId: 'overlap-active',
+    sessionId: 'parent-1',
+    revivedFrom: 'overlap-old',
+    state: 'running',
+    steps: [{ agent: 'worker', status: 'running', sessionFile: childFile }]
+  })
+  tracker.onToolStart('tc-resume-active', 'subagent_resume', { id: 'overlap-old', message: 'active round' })
+  tracker.onToolEnd('tc-resume-active', { details: resumeDetails('overlap-active', activeDir) }, false)
+  const beforeOverlap = published.length
+  const childBefore = childUpdates(published, childId).length
+
+  const overlapDir = makeAsyncDir(t, 'overlap-rejected')
+  writeStatus(overlapDir, {
+    runId: 'overlap-rejected',
+    sessionId: 'parent-1',
+    revivedFrom: 'overlap-old',
+    state: 'running',
+    steps: [{ agent: 'worker', status: 'running', sessionFile: childFile }]
+  })
+  tracker.onToolStart('tc-resume-overlap', 'subagent_resume', { id: 'overlap-old', message: 'overlap' })
+  tracker.onToolEnd('tc-resume-overlap', { details: resumeDetails('overlap-rejected', overlapDir) }, false)
+  assert.equal(published.length, beforeOverlap)
+  assert.equal(childUpdates(published, childId).length, childBefore)
+  assert.deepEqual(allChildIds(published), [childId])
+  assert.equal(
+    summaryUpdates(published).some(update => update.toolCallId === 'subagent-summary:parent-1:tc-resume-overlap'),
+    false
+  )
+
+  writeStatus(activeDir, {
+    runId: 'overlap-active',
+    sessionId: 'parent-1',
+    revivedFrom: 'overlap-old',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+  })
+  t.mock.timers.tick(1_000)
+  assert.deepEqual(childAnnouncements(published, childId).at(-1)?.state, { state: 'idle', stopReason: 'end_turn' })
+  assert.deepEqual(
+    finalSessionMessages(published, childId).map(message => message.text),
+    ['Initial task', 'active round']
+  )
+})
+
+test('subagents: history replay stops before malformed or missing boundaries and preserves confirmed rounds', t => {
+  {
+    const fixture = makeParent(t)
+    const childFile = writeChild(fixture, 'replay-malformed.jsonl', [
+      {
+        type: 'message',
+        id: 'u1',
+        timestamp: '2026-01-01T00:00:12.000Z',
+        message: { role: 'user', content: 'Task: Initial task' }
+      },
+      {
+        type: 'message',
+        id: 'a1',
+        timestamp: '2026-01-01T00:00:13.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Launch reply' }] }
+      },
+      {
+        type: 'message',
+        id: 'u2',
+        timestamp: '2026-01-01T00:00:20.000Z',
+        message: {
+          role: 'user',
+          content: 'Task: You are reviving a previous subagent conversation.\n\nOriginal run: old-run\nBROKEN'
+        }
+      },
+      {
+        type: 'message',
+        id: 'a2',
+        timestamp: '2026-01-01T00:00:21.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Future malformed reply' }] }
+      }
+    ])
+    const oldDir = makeAsyncDir(t, 'replay-old')
+    writeStatus(oldDir, {
+      runId: 'replay-old',
+      sessionId: 'parent-1',
+      toolCallId: 'tc-old',
+      state: 'complete',
+      steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile, finalOutput: 'Round 1 finished' }]
+    })
+    const newDir = makeAsyncDir(t, 'replay-new')
+    writeStatus(newDir, {
+      runId: 'replay-new',
+      sessionId: 'parent-1',
+      revivedFrom: 'replay-old',
+      state: 'complete',
+      steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile, finalOutput: 'Round 2 fallback' }]
+    })
+    const published: Published[] = []
+    const tracker = createTracker(fixture, { published })
+    t.after(() => tracker.dispose())
+    const calls = [
+      {
+        toolCallId: 'tc-old',
+        toolName: 'subagent',
+        args: { agent: 'worker', task: 'Initial task', async: true },
+        result: { details: resumeDetails('replay-old', oldDir) }
+      },
+      {
+        toolCallId: 'tc-resume',
+        toolName: 'subagent_resume',
+        args: { id: 'replay-old', message: 'go' },
+        result: { details: resumeDetails('replay-new', newDir) }
+      }
+    ]
+    tracker.prepareReplay(calls)
+    for (const call of calls) tracker.replay(call.toolCallId, call.args, call.result, call.toolName)
+    tracker.resume()
+    const childId = 'subagent:parent-1:tc-old:0'
+    assert.deepEqual(allChildIds(published), [childId])
+    assert.deepEqual(
+      finalSessionMessages(published, childId).map(message => message.text),
+      ['Initial task', 'go']
+    )
+    const chunks = childUpdates(published, childId)
+      .filter(update => update.sessionUpdate === 'agent_message_chunk')
+      .map(update => update.content?.text)
+    assert.equal(chunks.filter(text => text === 'Launch reply').length, 1)
+    assert.equal(chunks.includes('Round 2 fallback'), true)
+    assert.equal(chunks.includes('Future malformed reply'), false)
+    const wire = JSON.stringify(published)
+    assert.equal(wire.includes('reviving a previous subagent'), false)
+    assert.equal(wire.includes('Original run:'), false)
+    assert.equal(wire.includes(childFile), false)
+    assert.equal(finalSessionMessages(published, 'parent-1').length, 1)
+  }
+
+  {
+    const fixture = makeParent(t)
+    const childFile = writeChild(fixture, 'replay-missing.jsonl', [
+      {
+        type: 'message',
+        id: 'u1',
+        timestamp: '2026-01-01T00:00:12.000Z',
+        message: { role: 'user', content: 'Task: Initial task' }
+      },
+      {
+        type: 'message',
+        id: 'a1',
+        timestamp: '2026-01-01T00:00:13.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Launch reply' }] }
+      },
+      {
+        type: 'message',
+        id: 'u2',
+        timestamp: '2026-01-01T00:00:20.000Z',
+        message: { role: 'user', content: 'Task: plain future content' }
+      },
+      {
+        type: 'message',
+        id: 'a2',
+        timestamp: '2026-01-01T00:00:21.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Future raw reply' }] }
+      }
+    ])
+    const oldDir = makeAsyncDir(t, 'missing-old')
+    writeStatus(oldDir, {
+      runId: 'missing-old',
+      sessionId: 'parent-1',
+      toolCallId: 'tc-old',
+      state: 'complete',
+      steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile, finalOutput: 'Old result' }]
+    })
+    const newDir = makeAsyncDir(t, 'missing-new')
+    writeStatus(newDir, {
+      runId: 'missing-new',
+      sessionId: 'parent-1',
+      revivedFrom: 'missing-old',
+      state: 'complete',
+      steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile, finalOutput: 'Resume result' }]
+    })
+    const published: Published[] = []
+    const tracker = createTracker(fixture, { published })
+    t.after(() => tracker.dispose())
+    const calls = [
+      {
+        toolCallId: 'tc-old',
+        toolName: 'subagent',
+        args: { agent: 'worker', task: 'Initial task', async: true },
+        result: { details: resumeDetails('missing-old', oldDir) }
+      },
+      {
+        toolCallId: 'tc-resume',
+        toolName: 'subagent_resume',
+        args: { id: 'missing-old', message: 'go' },
+        result: { details: resumeDetails('missing-new', newDir) }
+      }
+    ]
+    tracker.prepareReplay(calls)
+    for (const call of calls) tracker.replay(call.toolCallId, call.args, call.result, call.toolName)
+    tracker.resume()
+    const childId = 'subagent:parent-1:tc-old:0'
+    assert.deepEqual(allChildIds(published), [childId])
+    assert.deepEqual(
+      finalSessionMessages(published, childId).map(message => message.text),
+      ['Initial task', 'go']
+    )
+    const chunks = childUpdates(published, childId)
+      .filter(update => update.sessionUpdate === 'agent_message_chunk')
+      .map(update => update.content?.text)
+    assert.equal(chunks.includes('Old result'), true)
+    assert.equal(chunks.includes('Resume result'), true)
+    assert.equal(chunks.includes('Future raw reply'), false)
+    assert.equal(chunks.includes('Launch reply'), false)
+  }
+})
+
+test('subagents: same-source same-text resume records are ambiguous and are never assigned to the earlier round', t => {
+  const fixture = makeParent(t)
+  const childFile = writeChild(fixture, 'ambiguous-boundaries.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Task: Initial task' }
+    },
+    {
+      type: 'message',
+      id: 'a1',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Launch reply' }] }
+    }
+  ])
+  appendFileSync(
+    childFile,
+    jsonl(
+      {
+        type: 'message',
+        id: 'u2',
+        timestamp: '2026-01-01T00:00:20.000Z',
+        message: {
+          role: 'user',
+          content: buildRevivalPrompt({ runId: 'ambiguous-old', sessionFile: childFile, message: 'same' })
+        }
+      },
+      {
+        type: 'message',
+        id: 'a2',
+        timestamp: '2026-01-01T00:00:21.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Ambiguous reply' }] }
+      }
+    )
+  )
+  const oldDir = makeAsyncDir(t, 'ambiguous-old')
+  writeStatus(oldDir, {
+    runId: 'ambiguous-old',
+    sessionId: 'parent-1',
+    toolCallId: 'tc-old',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+  })
+  const firstDir = makeAsyncDir(t, 'ambiguous-first')
+  writeStatus(firstDir, {
+    runId: 'ambiguous-first',
+    sessionId: 'parent-1',
+    revivedFrom: 'ambiguous-old',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile, finalOutput: 'First fallback' }]
+  })
+  const secondDir = makeAsyncDir(t, 'ambiguous-second')
+  writeStatus(secondDir, {
+    runId: 'ambiguous-second',
+    sessionId: 'parent-1',
+    revivedFrom: 'ambiguous-old',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile, finalOutput: 'Second fallback' }]
+  })
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+  const calls = [
+    {
+      toolCallId: 'tc-old',
+      toolName: 'subagent',
+      args: { agent: 'worker', task: 'Initial task', async: true },
+      result: { details: resumeDetails('ambiguous-old', oldDir) }
+    },
+    {
+      toolCallId: 'tc-r1',
+      toolName: 'subagent_resume',
+      args: { id: 'ambiguous-old', message: 'same' },
+      result: { details: resumeDetails('ambiguous-first', firstDir) }
+    },
+    {
+      toolCallId: 'tc-r2',
+      toolName: 'subagent_resume',
+      args: { id: 'ambiguous-old', message: 'same' },
+      result: { details: resumeDetails('ambiguous-second', secondDir) }
+    }
+  ]
+  tracker.prepareReplay(calls)
+  for (const call of calls) tracker.replay(call.toolCallId, call.args, call.result, call.toolName)
+  tracker.resume()
+  const childId = 'subagent:parent-1:tc-old:0'
+  assert.deepEqual(allChildIds(published), [childId])
+  assert.deepEqual(
+    finalSessionMessages(published, childId).map(message => message.text),
+    ['Initial task', 'same', 'same']
+  )
+  const chunks = childUpdates(published, childId)
+    .filter(update => update.sessionUpdate === 'agent_message_chunk')
+    .map(update => update.content?.text)
+  assert.equal(chunks.includes('Launch reply'), true)
+  assert.equal(chunks.includes('Ambiguous reply'), false)
+  assert.equal(chunks.includes('First fallback'), true)
+  assert.equal(chunks.includes('Second fallback'), true)
+  assert.equal(JSON.stringify(published).includes('reviving a previous subagent'), false)
+})
+
+test('subagents: same-name different subagents keep separate entries and only the resumed child reuses its window', t => {
+  const fixture = makeParent(t)
+  const childA = writeChild(fixture, 'same-name-a.jsonl', [
+    {
+      type: 'message',
+      id: 'ua1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Task: Shared task' }
+    },
+    {
+      type: 'message',
+      id: 'ua2',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Reply A' }] }
+    }
+  ])
+  const childB = writeChild(fixture, 'same-name-b.jsonl', [
+    {
+      type: 'message',
+      id: 'ub1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Task: Shared task' }
+    },
+    {
+      type: 'message',
+      id: 'ub2',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Reply B' }] }
+    }
+  ])
+  const dirA = makeAsyncDir(t, 'same-name-run-a')
+  writeStatus(dirA, {
+    runId: 'same-name-run-a',
+    sessionId: 'parent-1',
+    toolCallId: 'tc-a',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childA }]
+  })
+  const dirB = makeAsyncDir(t, 'same-name-run-b')
+  writeStatus(dirB, {
+    runId: 'same-name-run-b',
+    sessionId: 'parent-1',
+    toolCallId: 'tc-b',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childB }]
+  })
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+  tracker.onToolStart('tc-a', 'subagent', { agent: 'worker', task: 'Shared task', async: true })
+  tracker.onToolEnd('tc-a', { details: resumeDetails('same-name-run-a', dirA) }, false)
+  tracker.onToolStart('tc-b', 'subagent', { agent: 'worker', task: 'Shared task', async: true })
+  tracker.onToolEnd('tc-b', { details: resumeDetails('same-name-run-b', dirB) }, false)
+  const childIdA = 'subagent:parent-1:tc-a:0'
+  const childIdB = 'subagent:parent-1:tc-b:0'
+  assert.deepEqual(allChildIds(published), [childIdA, childIdB])
+
+  appendFileSync(
+    childA,
+    jsonl(
+      {
+        type: 'message',
+        id: 'ua3',
+        timestamp: '2026-01-01T00:00:20.000Z',
+        message: {
+          role: 'user',
+          content: buildRevivalPrompt({ runId: 'same-name-run-a', sessionFile: childA, message: 'Follow A' })
+        }
+      },
+      {
+        type: 'message',
+        id: 'ua4',
+        timestamp: '2026-01-01T00:00:21.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Reply A2' }] }
+      }
+    )
+  )
+  const resumeDir = makeAsyncDir(t, 'same-name-resume-a')
+  writeStatus(resumeDir, {
+    runId: 'same-name-resume-a',
+    sessionId: 'parent-1',
+    revivedFrom: 'same-name-run-a',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childA }]
+  })
+  tracker.onToolStart('tc-resume-a', 'subagent_resume', { id: 'same-name-run-a', message: 'Follow A' })
+  tracker.onToolEnd('tc-resume-a', { details: resumeDetails('same-name-resume-a', resumeDir) }, false)
+  assert.deepEqual(allChildIds(published), [childIdA, childIdB])
+  assert.deepEqual(
+    finalSessionMessages(published, childIdA).map(message => message.text),
+    ['Shared task', 'Follow A']
+  )
+  assert.deepEqual(
+    finalSessionMessages(published, childIdB).map(message => message.text),
+    ['Shared task']
+  )
+  assert.equal(
+    childUpdates(published, childIdB).some(update => update.content?.text === 'Reply A2'),
+    false
+  )
+  const parentMessages = finalSessionMessages(published, 'parent-1')
+  assert.equal(parentMessages.filter(message => message.recipientSessionId === childIdA).length, 1)
+  assert.equal(parentMessages.filter(message => message.recipientSessionId === childIdB).length, 1)
+  assert.equal(
+    summaryUpdates(published).every(update => !String(update.toolCallId).includes('tc-resume-a')),
+    true
+  )
+})
+
+test('subagents: resumed edit diffs stay single and truncated or replaced files degrade independently', t => {
+  const fixture = makeParent(t)
+  const patchOne = '--- src/a.ts\n+++ src/a.ts\n@@ -1,2 +1,2 @@\n-one\n-two\n+ONE\n+two\n'
+  const childFile = writeChild(fixture, 'diff-reuse.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Task: Edit task' }
+    },
+    {
+      type: 'message',
+      id: 'a1',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: {
+        role: 'assistant',
+        content: [
+          {
+            type: 'toolCall',
+            id: 'edit-1',
+            name: 'edit',
+            arguments: { path: 'src/a.ts', edits: [{ oldText: 'one', newText: 'ONE' }] }
+          }
+        ]
+      }
+    },
+    {
+      type: 'message',
+      id: 'r1',
+      timestamp: '2026-01-01T00:00:14.000Z',
+      message: {
+        role: 'toolResult',
+        toolCallId: 'edit-1',
+        toolName: 'edit',
+        content: [{ type: 'text', text: 'Successfully replaced 1 block(s) in src/a.ts.' }],
+        details: { patch: patchOne }
+      }
+    }
+  ])
+  const oldDir = makeAsyncDir(t, 'diff-old')
+  writeStatus(oldDir, {
+    runId: 'diff-old',
+    sessionId: 'parent-1',
+    toolCallId: 'tc-old',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+  })
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+  tracker.onToolStart('tc-old', 'subagent', { agent: 'worker', task: 'Edit task', async: true })
+  tracker.onToolEnd('tc-old', { details: resumeDetails('diff-old', oldDir) }, false)
+  const childId = 'subagent:parent-1:tc-old:0'
+  const diffUpdates = (predicateToolCallId: string) =>
+    childUpdates(published, childId).filter(
+      update =>
+        update.sessionUpdate === 'tool_call_update' &&
+        (update as any).toolCallId === predicateToolCallId &&
+        (update as any).content?.[0]?.type === 'diff'
+    )
+  assert.equal(diffUpdates('edit-1').length, 1)
+
+  appendFileSync(
+    childFile,
+    jsonl(
+      {
+        type: 'message',
+        id: 'u2',
+        timestamp: '2026-01-01T00:00:20.000Z',
+        message: {
+          role: 'user',
+          content: buildRevivalPrompt({ runId: 'diff-old', sessionFile: childFile, message: 'Next edit' })
+        }
+      },
+      {
+        type: 'message',
+        id: 'a2',
+        timestamp: '2026-01-01T00:00:21.000Z',
+        message: {
+          role: 'assistant',
+          content: [
+            {
+              type: 'toolCall',
+              id: 'edit-2',
+              name: 'edit',
+              arguments: { path: 'src/a.ts', edits: [{ oldText: 'two', newText: 'TWO' }] }
+            }
+          ]
+        }
+      },
+      {
+        type: 'message',
+        id: 'r2',
+        timestamp: '2026-01-01T00:00:22.000Z',
+        message: {
+          role: 'toolResult',
+          toolCallId: 'edit-2',
+          toolName: 'edit',
+          content: [{ type: 'text', text: 'Successfully replaced 1 block(s) in src/a.ts.' }],
+          details: { patch: '--- src/a.ts\n+++ src/a.ts\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n' }
+        }
+      }
+    )
+  )
+  const newDir = makeAsyncDir(t, 'diff-new')
+  writeStatus(newDir, {
+    runId: 'diff-new',
+    sessionId: 'parent-1',
+    revivedFrom: 'diff-old',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+  })
+  tracker.onToolStart('tc-resume', 'subagent_resume', { id: 'diff-old', message: 'Next edit' })
+  tracker.onToolEnd('tc-resume', { details: resumeDetails('diff-new', newDir) }, false)
+  assert.deepEqual(allChildIds(published), [childId])
+  assert.equal(diffUpdates('edit-1').length, 1)
+  assert.equal(diffUpdates('edit-2').length, 1)
+  assert.deepEqual(
+    finalSessionMessages(published, childId).map(message => message.text),
+    ['Edit task', 'Next edit']
+  )
+
+  for (const mode of ['truncate', 'replace'] as const) {
+    const degradeFixture = makeParent(t)
+    const degradeFile = writeChild(degradeFixture, `degrade-${mode}.jsonl`, [
+      {
+        type: 'message',
+        id: 'du1',
+        timestamp: '2026-01-01T00:00:12.000Z',
+        message: { role: 'user', content: 'Task: Degrade task' }
+      },
+      {
+        type: 'message',
+        id: 'da1',
+        timestamp: '2026-01-01T00:00:13.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Old reply' }] }
+      }
+    ])
+    const degradeOld = makeAsyncDir(t, `degrade-old-${mode}`)
+    writeStatus(degradeOld, {
+      runId: `degrade-old-${mode}`,
+      sessionId: 'parent-1',
+      toolCallId: 'tc-degrade-old',
+      state: 'complete',
+      steps: [{ agent: 'worker', status: 'complete', sessionFile: degradeFile }]
+    })
+    const degradePublished: Published[] = []
+    const degradeTracker = createTracker(degradeFixture, { published: degradePublished })
+    t.after(() => degradeTracker.dispose())
+    degradeTracker.onToolStart('tc-degrade-old', 'subagent', {
+      agent: 'worker',
+      task: 'Degrade task',
+      async: true
+    })
+    degradeTracker.onToolEnd('tc-degrade-old', { details: resumeDetails(`degrade-old-${mode}`, degradeOld) }, false)
+    const degradeChildId = 'subagent:parent-1:tc-degrade-old:0'
+    const oldChildUpdates = JSON.stringify(childUpdates(degradePublished, degradeChildId))
+    const failureBlock = [
+      {
+        type: 'message',
+        id: 'du2',
+        timestamp: '2026-01-01T00:00:20.000Z',
+        message: {
+          role: 'user',
+          content: buildRevivalPrompt({
+            runId: `degrade-old-${mode}`,
+            sessionFile: degradeFile,
+            message: 'Degraded follow-up'
+          })
+        }
+      },
+      {
+        type: 'message',
+        id: 'da2',
+        timestamp: '2026-01-01T00:00:21.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Degraded reply' }] }
+      }
+    ]
+    const replacement = jsonl(
+      {
+        type: 'session',
+        version: 3,
+        id: 'child-degrade',
+        timestamp: '2026-01-01T00:00:10.000Z',
+        cwd: degradeFixture.workCwd,
+        parentSession: degradeFixture.parentSessionFile
+      },
+      ...failureBlock
+    )
+    if (mode === 'replace') {
+      unlinkSync(degradeFile)
+      writeFileSync(degradeFile, replacement)
+    } else {
+      writeFileSync(degradeFile, replacement)
+    }
+    const degradeNew = makeAsyncDir(t, `degrade-new-${mode}`)
+    writeStatus(degradeNew, {
+      runId: `degrade-new-${mode}`,
+      sessionId: 'parent-1',
+      revivedFrom: `degrade-old-${mode}`,
+      state: 'complete',
+      steps: [{ agent: 'worker', status: 'complete', sessionFile: degradeFile }]
+    })
+    degradeTracker.onToolStart('tc-degrade-resume', 'subagent_resume', {
+      id: `degrade-old-${mode}`,
+      message: 'Degraded follow-up'
+    })
+    degradeTracker.onToolEnd('tc-degrade-resume', { details: resumeDetails(`degrade-new-${mode}`, degradeNew) }, false)
+    assert.equal(JSON.stringify(childUpdates(degradePublished, degradeChildId)), oldChildUpdates, mode)
+    const independentId = 'subagent:parent-1:tc-degrade-resume:0'
+    assert.equal(allChildIds(degradePublished).includes(independentId), true, mode)
+    const independentWire = JSON.stringify(childUpdates(degradePublished, independentId))
+    assert.equal(independentWire.includes('reviving a previous subagent'), false, mode)
+    assert.equal(independentWire.includes(degradeFile), false, mode)
+    assert.equal(independentWire.includes('Degraded reply'), true, mode)
+  }
+})
+
+test('SubagentNotificationRouter: workflow resume child notices bind only to the unique new run card', () => {
+  const router = new SubagentNotificationRouter()
+  router.markCardAppeared('tc-launch', { workflow: 'parallel', args: { tasks: [{ agent: 'plan' }] } })
+  router.recordLaunchResult(
+    'tc-launch',
+    launchResult({
+      mode: 'workflow',
+      runId: 'wf-old',
+      asyncId: 'wf-old',
+      asyncDir: '/tmp/async/wf-old',
+      workflowChildren: { children: [] }
+    })
+  )
+  router.markResumeCardAppeared('tc-resume', { id: 'wf-old' })
+  router.recordLaunchResult(
+    'tc-resume',
+    launchResult(
+      { mode: 'workflow', runId: 'wf-new', asyncId: 'wf-new', asyncDir: '/tmp/async/wf-new' },
+      'Revived workflow from wf-old.'
+    )
+  )
+  const newNotice = notifyMessage(
+    'subagent-incremental-child-notify',
+    'Workflow child paused (needs attention): **plan**\nWorkflow run: wf-new\nOutput: /tmp/plan.md',
+    { childKey: 'plan', outcome: 'paused' }
+  )
+  const routed = router.route(newNotice, { replay: false })
+  assert.equal(routed.texts.length, 0)
+  assert.equal(routed.updates.length, 1)
+  assert.equal(routed.updates[0]?.toolCallId, 'tc-resume')
+  assert.match(JSON.stringify(routed.updates[0]?.content), /paused \(needs attention\)/)
+  // Duplicate notice is ignored.
+  assert.deepEqual(router.route(newNotice, { replay: false }), { updates: [], texts: [] })
+  // A late notice with a newly learned child key still reaches the same resume card.
+  const lateNotice = notifyMessage(
+    'subagent-incremental-child-notify',
+    'Workflow child failed: **review**\nWorkflow run: wf-new',
+    { childKey: 'review', outcome: 'failed' }
+  )
+  const late = router.route(lateNotice, { replay: false })
+  assert.equal(late.updates[0]?.toolCallId, 'tc-resume')
+  // Original launch run keeps its own card.
+  const oldNotice = notifyMessage(
+    'subagent-incremental-child-notify',
+    'Workflow child failed: **plan**\nWorkflow run: wf-old',
+    { childKey: 'plan', outcome: 'failed' }
+  )
+  assert.equal(router.route(oldNotice, { replay: false }).updates[0]?.toolCallId, 'tc-launch')
+
+  const ambiguous = new SubagentNotificationRouter()
+  for (const toolCallId of ['tc-a', 'tc-b']) {
+    ambiguous.markCardAppeared(toolCallId, {})
+    ambiguous.recordLaunchResult(
+      toolCallId,
+      launchResult({
+        mode: 'workflow',
+        runId: 'wf-same',
+        asyncId: 'wf-same',
+        asyncDir: '/tmp/async/wf-same'
+      })
+    )
+  }
+  const ambiguousResult = ambiguous.route(
+    notifyMessage('subagent-incremental-child-notify', 'Workflow child failed: **plan**\nWorkflow run: wf-same', {
+      childKey: 'plan',
+      outcome: 'failed'
+    }),
+    { replay: false }
+  )
+  assert.equal(ambiguousResult.updates.length, 0)
+  assert.equal(ambiguousResult.texts.length, 1)
+})
+
+test('subagents: settled runs release summary batches and avoid repeated summary emissions', t => {
+  const fixture = makeParent(t)
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+  for (let i = 0; i < 5; i++) {
+    const dir = makeAsyncDir(t, `batch-run-${i}`)
+    writeStatus(dir, {
+      runId: `batch-run-${i}`,
+      sessionId: 'parent-1',
+      toolCallId: `tc-${i}`,
+      state: 'complete',
+      steps: [{ agent: 'worker', status: 'complete' }]
+    })
+    tracker.onToolStart(`tc-${i}`, 'subagent', { agent: 'worker', task: `Task ${i}` })
+    tracker.onToolEnd(`tc-${i}`, { details: resumeDetails(`batch-run-${i}`, dir) }, false)
+  }
+  assert.equal((tracker as any).batches.size, 0)
+  assert.equal((tracker as any).currentBatch, null)
+  assert.equal(summaryUpdates(published).filter(update => !update.toolCallId.includes(':tc-')).length, 0)
+})
+
+test('subagents: SubagentTracker publishes live child edit diffs and keeps write previews', t => {
+  const fixture = makeParent(t)
+  const patch = '--- src/a.ts\n+++ src/a.ts\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n'
+  const childFile = writeChild(fixture, 'edit-live.jsonl', [
+    {
+      type: 'message',
+      id: 'a1',
+      timestamp: '2026-01-01T00:00:11.000Z',
+      message: {
+        role: 'assistant',
+        content: [
+          {
+            type: 'toolCall',
+            id: 'edit-1',
+            name: 'edit',
+            arguments: { path: 'src/a.ts', edits: [{ oldText: 'two', newText: 'TWO' }] }
+          },
+          {
+            type: 'toolCall',
+            id: 'write-1',
+            name: 'write',
+            arguments: { path: 'src/out.ts', content: 'export const x = 1\n' }
+          }
+        ]
+      }
+    },
+    {
+      type: 'message',
+      id: 'r1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: {
+        role: 'toolResult',
+        toolCallId: 'edit-1',
+        toolName: 'edit',
+        content: [{ type: 'text', text: 'Successfully replaced 1 block(s) in src/a.ts.' }],
+        details: { patch }
+      }
+    },
+    {
+      type: 'message',
+      id: 'r2',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: {
+        role: 'toolResult',
+        toolCallId: 'write-1',
+        toolName: 'write',
+        content: [{ type: 'text', text: 'Successfully wrote to src/out.ts' }]
+      }
+    }
+  ])
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+
+  tracker.onToolStart('tc-edit-live', 'subagent', { agent: 'worker', task: 'Edit task' })
+  tracker.onToolUpdate('tc-edit-live', {
+    details: {
+      mode: 'single',
+      progress: [{ index: 0, agent: 'worker', status: 'running', sessionFile: childFile }]
+    }
+  })
+  const childId = 'subagent:parent-1:tc-edit-live:0'
+  const liveUpdates = childUpdates(published, childId)
+  const editUpdate = liveUpdates.find(
+    update => update.sessionUpdate === 'tool_call_update' && (update as any).toolCallId === 'edit-1'
+  )
+  assert.deepEqual(editUpdate?.content, [
+    {
+      type: 'diff',
+      path: `${fixture.workCwd}/src/a.ts`,
+      oldText: 'one\ntwo\nthree\n',
+      newText: 'one\nTWO\nthree\n'
+    }
+  ])
+  const writeUpdate = liveUpdates.find(
+    update => update.sessionUpdate === 'tool_call_update' && (update as any).toolCallId === 'write-1'
+  )
+  assert.equal(writeUpdate?.content?.[0]?.type, 'content')
+  assert.match(writeUpdate?.content?.[0]?.content?.text, /Written content \(not a diff\): src\/out\.ts/)
+  assert.equal(
+    writeUpdate?.content?.some((item: any) => item.type === 'diff'),
+    false
+  )
+
+  tracker.onToolEnd(
+    'tc-edit-live',
+    {
+      details: {
+        mode: 'single',
+        results: [
+          {
+            index: 0,
+            agent: 'worker',
+            status: 'complete',
+            sessionFile: childFile,
+            exitCode: 0,
+            finalOutput: 'Done'
+          }
+        ]
+      }
+    },
+    false
+  )
+  assert.equal(
+    childUpdates(published, childId).filter(
+      update => update.sessionUpdate === 'tool_call_update' && (update as any).toolCallId === 'edit-1'
+    ).length,
+    1
+  )
+})
+
+test('subagents: SubagentTracker replay publishes child edit diffs once from the trusted session file', t => {
+  const fixture = makeParent(t)
+  const patch = '--- src/a.ts\n+++ src/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n'
+  const childFile = writeChild(fixture, 'edit-replay.jsonl', [
+    {
+      type: 'message',
+      id: 'a1',
+      timestamp: '2026-01-01T00:00:11.000Z',
+      message: {
+        role: 'assistant',
+        content: [
+          {
+            type: 'toolCall',
+            id: 'edit-replay-1',
+            name: 'edit',
+            arguments: { path: 'src/a.ts' }
+          }
+        ]
+      }
+    },
+    {
+      type: 'message',
+      id: 'r1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: {
+        role: 'toolResult',
+        toolCallId: 'edit-replay-1',
+        toolName: 'edit',
+        content: [{ type: 'text', text: 'done' }],
+        details: { patch }
+      }
+    }
+  ])
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+  const result = {
+    details: {
+      mode: 'single',
+      results: [
+        { index: 0, agent: 'worker', status: 'complete', sessionFile: childFile, exitCode: 0, finalOutput: 'Done' }
+      ]
+    }
+  }
+  tracker.replay('tc-edit-replay', { agent: 'worker', task: 'Replay edit' }, result)
+  tracker.replay('tc-edit-replay', { agent: 'worker', task: 'Replay edit' }, result)
+  const childId = 'subagent:parent-1:tc-edit-replay:0'
+  const updates = childUpdates(published, childId).filter(
+    update => update.sessionUpdate === 'tool_call_update' && (update as any).toolCallId === 'edit-replay-1'
+  )
+  assert.equal(updates.length, 1)
+  assert.deepEqual(updates[0]?.content, [
+    {
+      type: 'diff',
+      path: `${fixture.workCwd}/src/a.ts`,
+      oldText: 'a\n',
+      newText: 'b\n'
+    }
+  ])
+})
+
+test('subagents: SubagentTracker fallback without a trusted edit call path keeps text display', t => {
+  const fixture = makeParent(t)
+  const patch = '--- src/a.ts\n+++ src/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n'
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+  const messages = [
+    {
+      role: 'toolResult',
+      toolCallId: 'edit-no-call',
+      toolName: 'edit',
+      content: [{ type: 'text', text: 'edit fallback text' }],
+      details: { patch }
+    }
+  ]
+  tracker.onToolStart('tc-edit-fallback', 'subagent', { agent: 'worker', task: 'Fallback edit' })
+  tracker.onToolEnd(
+    'tc-edit-fallback',
+    {
+      details: {
+        mode: 'single',
+        results: [{ index: 0, agent: 'worker', status: 'complete', cwd: fixture.workCwd, messages }]
+      }
+    },
+    false
+  )
+  const childId = 'subagent:parent-1:tc-edit-fallback:0'
+  const updates = childUpdates(published, childId)
+  assert.equal(
+    updates.some(
+      update =>
+        update.sessionUpdate === 'tool_call_update' &&
+        Array.isArray(update.content) &&
+        update.content.some((item: any) => item.type === 'diff')
+    ),
+    false
+  )
+  const editUpdate = updates.find(
+    update => update.sessionUpdate === 'tool_call_update' && (update as any).toolCallId === 'edit-no-call'
+  )
+  assert.equal(editUpdate?.content?.[0]?.content?.text, 'edit fallback text')
+})
+
+test('subagents: replay stops at hidden or unverifiable resume boundaries before future replies', t => {
+  const fixture = makeParent(t)
+  const run1 = '11111111-aaaa-bbbb-cccc-1234567890ab'
+  const run2 = '22222222-aaaa-bbbb-cccc-1234567890ab'
+  const run3 = '33333333-aaaa-bbbb-cccc-1234567890ab'
+  const childFile = writeChild(fixture, 'hidden-boundary.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Task: Initial task' }
+    },
+    {
+      type: 'message',
+      id: 'a1',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Launch reply' }] }
+    }
+  ])
+  appendFileSync(
+    childFile,
+    jsonl(
+      {
+        type: 'message',
+        id: 'u2',
+        timestamp: '2026-01-01T00:00:20.000Z',
+        message: {
+          role: 'user',
+          content: buildRevivalPrompt({ runId: run1, sessionFile: childFile, message: 'second' })
+        }
+      },
+      {
+        type: 'message',
+        id: 'a2',
+        timestamp: '2026-01-01T00:00:21.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Second reply' }] }
+      },
+      {
+        type: 'message',
+        id: 'u3',
+        timestamp: '2026-01-01T00:00:30.000Z',
+        redacted: true,
+        message: {
+          role: 'user',
+          content: buildRevivalPrompt({ runId: run2, sessionFile: childFile, message: 'third' })
+        }
+      },
+      {
+        type: 'message',
+        id: 'a3',
+        timestamp: '2026-01-01T00:00:31.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'FUTURE_HIDDEN_REPLY' }] }
+      }
+    )
+  )
+  const oldDir = makeAsyncDir(t, run1, fixture.root)
+  writeStatus(oldDir, {
+    runId: run1,
+    sessionId: 'parent-1',
+    toolCallId: 'tc-old',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+  })
+  const r2Dir = makeAsyncDir(t, run2, fixture.root)
+  writeStatus(r2Dir, {
+    runId: run2,
+    sessionId: 'parent-1',
+    revivedFrom: run1,
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+  })
+  const r3Dir = makeAsyncDir(t, run3, fixture.root)
+  writeStatus(r3Dir, {
+    runId: run3,
+    sessionId: 'parent-1',
+    revivedFrom: run2,
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile, finalOutput: 'Third fallback' }]
+  })
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+  const calls = [
+    {
+      toolCallId: 'tc-old',
+      toolName: 'subagent',
+      args: { agent: 'worker', task: 'Initial task', async: true },
+      result: { details: resumeDetails(run1, oldDir) }
+    },
+    {
+      toolCallId: 'tc-r2',
+      toolName: 'subagent_resume',
+      args: { id: run1, message: 'second' },
+      result: { details: resumeDetails(run2, r2Dir) }
+    },
+    {
+      toolCallId: 'tc-r3',
+      toolName: 'subagent_resume',
+      args: { id: run2, message: 'third' },
+      result: { details: resumeDetails(run3, r3Dir) }
+    }
+  ]
+  tracker.prepareReplay(calls)
+  for (const call of calls) tracker.replay(call.toolCallId, call.args, call.result, call.toolName)
+  tracker.resume()
+  const childId = 'subagent:parent-1:tc-old:0'
+  assert.deepEqual(allChildIds(published), [childId])
+  assert.deepEqual(
+    finalSessionMessages(published, childId).map(message => message.text),
+    ['Initial task', 'second', 'third']
+  )
+  const chunks = childUpdates(published, childId)
+    .filter(update => update.sessionUpdate === 'agent_message_chunk')
+    .map(update => update.content?.text)
+  assert.equal(chunks.filter(text => text === 'Second reply').length, 1)
+  assert.equal(chunks.includes('Third fallback'), true)
+  assert.equal(chunks.includes('FUTURE_HIDDEN_REPLY'), false)
+  const wire = JSON.stringify(published)
+  assert.equal(wire.includes('reviving a previous subagent'), false)
+  assert.equal(wire.includes(childFile), false)
+  assert.equal(
+    finalSessionMessages(published, 'parent-1').filter(message => message.recipientSessionId === childId).length,
+    1
+  )
+})
+
+test('subagents: independent resume decision never re-merges or drops an announced window', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const fixture = makeParent(t)
+  const originalEntries = [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Task: Initial task' }
+    },
+    {
+      type: 'message',
+      id: 'a1',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Launch reply' }] }
+    }
+  ]
+  const childFile = writeChild(fixture, 'decided.jsonl', originalEntries)
+  const oldDir = makeAsyncDir(t, 'decided-old')
+  writeStatus(oldDir, {
+    runId: 'decided-old',
+    sessionId: 'parent-1',
+    toolCallId: 'tc-old',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+  })
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published, pollIntervalMs: 1_000 })
+  t.after(() => tracker.dispose())
+  tracker.onToolStart('tc-old', 'subagent', { agent: 'worker', task: 'Initial task', async: true })
+  tracker.onToolEnd('tc-old', { details: resumeDetails('decided-old', oldDir) }, false)
+  await drain()
+  const originalId = 'subagent:parent-1:tc-old:0'
+  assert.deepEqual(allChildIds(published), [originalId])
+
+  // Rewrite the trusted prefix before the first resume poll so reuse declines and the independent window announces.
+  writeChild(fixture, 'decided.jsonl', [
+    {
+      type: 'message',
+      id: 'tampered',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Tampered task' }
+    },
+    {
+      type: 'message',
+      id: 'tampered-2',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Tampered tail' }] }
+    }
+  ])
+  const newDir = makeAsyncDir(t, 'decided-new')
+  writeStatus(newDir, {
+    runId: 'decided-new',
+    sessionId: 'parent-1',
+    revivedFrom: 'decided-old',
+    state: 'running',
+    steps: [{ agent: 'worker', status: 'running', sessionFile: childFile }]
+  })
+  tracker.onToolStart('tc-resume', 'subagent_resume', { id: 'decided-old', message: 'continue' })
+  tracker.onToolEnd('tc-resume', { details: resumeDetails('decided-new', newDir) }, false)
+  await drain()
+  const independentId = 'subagent:parent-1:tc-resume:0'
+  assert.deepEqual(allChildIds(published), [originalId, independentId])
+  assert.deepEqual(
+    finalSessionMessages(published, originalId).map(message => message.text),
+    ['Initial task']
+  )
+
+  // Restore the original bytes and complete the run; the decided independent path stays settled.
+  writeChild(fixture, 'decided.jsonl', originalEntries)
+  writeStatus(newDir, {
+    runId: 'decided-new',
+    sessionId: 'parent-1',
+    revivedFrom: 'decided-old',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile, finalOutput: 'Resumed done' }]
+  })
+  t.mock.timers.tick(1_000)
+  await drain()
+  assert.deepEqual(allChildIds(published), [originalId, independentId])
+  assert.deepEqual(
+    finalSessionMessages(published, originalId).map(message => message.text),
+    ['Initial task']
+  )
+  assert.equal(
+    childUpdates(published, originalId).some(update => update.content?.text === 'Tampered tail'),
+    false
+  )
+  assert.equal(
+    childUpdates(published, originalId).some(update => update.content?.text === 'Resumed done'),
+    false
+  )
+  assert.deepEqual(childAnnouncements(published, independentId).at(-1)?.state, {
+    state: 'idle',
+    stopReason: 'end_turn'
+  })
+})
+
+test('subagents: resume reuse rejects workflow and truncated status evidence and keeps normal path', t => {
+  const fixture = makeParent(t)
+  const run1 = '11111111-aaaa-bbbb-cccc-1234567890ab'
+  const childPath = join(fixture.sessionRoot, 'run-0', 'qualification.jsonl')
+  const childFile = writeChild(fixture, 'qualification.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Task: Initial task' }
+    },
+    {
+      type: 'message',
+      id: 'a1',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Launch reply' }] }
+    },
+    {
+      type: 'message',
+      id: 'u2',
+      timestamp: '2026-01-01T00:00:20.000Z',
+      message: {
+        role: 'user',
+        content: buildRevivalPrompt({ runId: run1, sessionFile: childPath, message: 'second' })
+      }
+    },
+    {
+      type: 'message',
+      id: 'a2',
+      timestamp: '2026-01-01T00:00:21.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Second reply' }] }
+    }
+  ])
+  const oldDir = makeAsyncDir(t, run1)
+  writeStatus(oldDir, {
+    runId: run1,
+    sessionId: 'parent-1',
+    toolCallId: 'tc-old',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+  })
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+  tracker.onToolStart('tc-old', 'subagent', { agent: 'worker', task: 'Initial task', async: true })
+  tracker.onToolEnd('tc-old', { details: resumeDetails(run1, oldDir) }, false)
+  const originalId = 'subagent:parent-1:tc-old:0'
+  assert.deepEqual(allChildIds(published), [originalId])
+
+  const variants: Array<{ id: string; status: Record<string, unknown> }> = [
+    {
+      id: 'workflow-key',
+      status: {
+        revivedFrom: run1,
+        workflowKey: 'wf',
+        state: 'complete',
+        steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+      }
+    },
+    {
+      id: 'parent-workflow',
+      status: {
+        revivedFrom: run1,
+        parentWorkflowRunId: 'wf-run',
+        state: 'complete',
+        steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+      }
+    },
+    {
+      id: 'workflow-object',
+      status: {
+        revivedFrom: run1,
+        workflow: {},
+        state: 'complete',
+        steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+      }
+    },
+    {
+      id: 'workflow-step',
+      status: {
+        revivedFrom: run1,
+        state: 'complete',
+        steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile, workflowKey: 'wf' }]
+      }
+    },
+    {
+      id: 'truncated',
+      status: {
+        revivedFrom: run1,
+        truncation: { truncated: true },
+        state: 'complete',
+        steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+      }
+    }
+  ]
+  for (const variant of variants) {
+    const runId = `qualification-${variant.id}`
+    const dir = makeAsyncDir(t, runId)
+    writeStatus(dir, {
+      runId,
+      sessionId: 'parent-1',
+      ...variant.status
+    })
+    tracker.onToolStart(`tc-${variant.id}`, 'subagent_resume', { id: run1, message: 'second' })
+    tracker.onToolEnd(`tc-${variant.id}`, { details: resumeDetails(runId, dir) }, false)
+  }
+  assert.deepEqual(
+    finalSessionMessages(published, originalId).map(message => message.text),
+    ['Initial task']
+  )
+  assert.equal(
+    childUpdates(published, originalId).some(update => update.content?.text === 'Second reply'),
+    false
+  )
+  for (const conflict of ['workflow-key', 'parent-workflow', 'workflow-object', 'workflow-step']) {
+    assert.equal(
+      allChildIds(published).some(id => id.startsWith(`subagent:parent-1:tc-${conflict}:`)),
+      false,
+      conflict
+    )
+  }
+  const truncatedId = 'subagent:parent-1:tc-truncated:0'
+  assert.equal(allChildIds(published).includes(truncatedId), true)
+
+  // A compliant ordinary async resume still reuses the original window.
+  const normalDir = makeAsyncDir(t, 'qualification-normal')
+  writeStatus(normalDir, {
+    runId: 'qualification-normal',
+    sessionId: 'parent-1',
+    revivedFrom: run1,
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+  })
+  tracker.onToolStart('tc-normal', 'subagent_resume', { id: run1, message: 'second' })
+  tracker.onToolEnd('tc-normal', { details: resumeDetails('qualification-normal', normalDir) }, false)
+  assert.deepEqual(
+    finalSessionMessages(published, originalId).map(message => message.text),
+    ['Initial task', 'second']
+  )
+  assert.equal(
+    childUpdates(published, originalId).filter(
+      update => update.sessionUpdate === 'agent_message_chunk' && update.content?.text === 'Second reply'
+    ).length,
+    1
+  )
+})
+
+test('subagents: foreground resume without trusted async source stays independent and text-safe', t => {
+  const fixture = makeParent(t)
+  const fgFile = writeChild(fixture, 'foreground.jsonl', [
+    {
+      type: 'message',
+      id: 'f1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Foreground task' }
+    },
+    {
+      type: 'message',
+      id: 'f2',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Foreground reply' }] }
+    }
+  ])
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published })
+  t.after(() => tracker.dispose())
+  tracker.onToolStart('tc-fg', 'subagent', { agent: 'worker', task: 'Foreground task' })
+  tracker.onToolEnd(
+    'tc-fg',
+    {
+      content: [{ type: 'text', text: 'Foreground done' }],
+      details: {
+        mode: 'single',
+        results: [{ index: 0, agent: 'worker', status: 'complete', sessionFile: fgFile, finalOutput: 'FG done' }]
+      }
+    },
+    false
+  )
+  const fgId = 'subagent:parent-1:tc-fg:0'
+  assert.deepEqual(allChildIds(published), [fgId])
+
+  // A foreground/non-async resume result only keeps the tool record and never creates or switches a child.
+  tracker.onToolStart('tc-fg-resume', 'subagent_resume', { id: 'fg-run', message: 'again' })
+  tracker.onToolEnd(
+    'tc-fg-resume',
+    {
+      content: [{ type: 'text', text: 'Foreground resumed' }],
+      details: {
+        mode: 'single',
+        results: [{ index: 0, agent: 'worker', status: 'complete', sessionFile: fgFile, finalOutput: 'FG again' }]
+      }
+    },
+    false
+  )
+  assert.deepEqual(allChildIds(published), [fgId])
+  assert.equal(
+    summaryUpdates(published).some(update => String(update.toolCallId).includes('tc-fg-resume')),
+    false
+  )
+  assert.equal(
+    childUpdates(published, fgId).some(update => update.content?.text === 'FG again'),
+    false
+  )
+
+  // A forged async resume pointing at a foreground source degrades independently without merging.
+  appendFileSync(
+    fgFile,
+    jsonl({
+      type: 'message',
+      id: 'u2',
+      timestamp: '2026-01-01T00:00:20.000Z',
+      message: {
+        role: 'user',
+        content: buildRevivalPrompt({ runId: 'fg-run', sessionFile: fgFile, message: 'async follow-up' })
+      }
+    })
+  )
+  const forgedDir = makeAsyncDir(t, 'forged-fg-resume')
+  writeStatus(forgedDir, {
+    runId: 'forged-fg-resume',
+    sessionId: 'parent-1',
+    revivedFrom: 'fg-run',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: fgFile }]
+  })
+  tracker.onToolStart('tc-fg-async', 'subagent_resume', { id: 'fg-run', message: 'async follow-up' })
+  tracker.onToolEnd('tc-fg-async', { details: resumeDetails('forged-fg-resume', forgedDir) }, false)
+  assert.deepEqual(allChildIds(published), [fgId, 'subagent:parent-1:tc-fg-async:0'])
+  assert.deepEqual(
+    finalSessionMessages(published, fgId).map(message => message.text),
+    ['Foreground task']
+  )
+  const degradedWire = JSON.stringify(childUpdates(published, 'subagent:parent-1:tc-fg-async:0'))
+  assert.equal(degradedWire.includes('reviving a previous subagent'), false)
+  assert.equal(degradedWire.includes(fgFile), false)
+})
+
+test('subagents: late old-round updates and terminal status never overwrite the active resumed round', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const fixture = makeParent(t)
+  const childFile = writeChild(fixture, 'late-old.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Task: Initial task' }
+    },
+    {
+      type: 'message',
+      id: 'a1',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Launch reply' }] }
+    }
+  ])
+  const oldDir = makeAsyncDir(t, 'late-old-run')
+  writeStatus(oldDir, {
+    runId: 'late-old-run',
+    sessionId: 'parent-1',
+    toolCallId: 'tc-old',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+  })
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published, pollIntervalMs: 1_000 })
+  t.after(() => tracker.dispose())
+  tracker.onToolStart('tc-old', 'subagent', { agent: 'worker', task: 'Initial task', async: true })
+  tracker.onToolEnd('tc-old', { details: resumeDetails('late-old-run', oldDir) }, false)
+  await drain()
+  const childId = 'subagent:parent-1:tc-old:0'
+
+  appendFileSync(
+    childFile,
+    jsonl(
+      {
+        type: 'message',
+        id: 'u2',
+        timestamp: '2026-01-01T00:00:20.000Z',
+        message: {
+          role: 'user',
+          content: buildRevivalPrompt({ runId: 'late-old-run', sessionFile: childFile, message: 'second' })
+        }
+      },
+      {
+        type: 'message',
+        id: 'a2',
+        timestamp: '2026-01-01T00:00:21.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Second reply' }] }
+      }
+    )
+  )
+  const newDir = makeAsyncDir(t, 'late-new-run')
+  writeStatus(newDir, {
+    runId: 'late-new-run',
+    sessionId: 'parent-1',
+    revivedFrom: 'late-old-run',
+    state: 'running',
+    steps: [{ agent: 'worker', status: 'running', sessionFile: childFile }]
+  })
+  tracker.onToolStart('tc-resume', 'subagent_resume', { id: 'late-old-run', message: 'second' })
+  tracker.onToolEnd('tc-resume', { details: resumeDetails('late-new-run', newDir) }, false)
+  await drain()
+  assert.deepEqual(allChildIds(published), [childId])
+  assert.deepEqual(childAnnouncements(published, childId).at(-1)?.state, { state: 'running' })
+
+  // Late updates and terminal data from the retired launch round must not reach the active round.
+  tracker.onToolUpdate('tc-old', {
+    details: {
+      mode: 'single',
+      progress: [{ index: 0, agent: 'worker', status: 'error', sessionFile: childFile, currentTool: 'late' }]
+    }
+  })
+  tracker.onToolEnd(
+    'tc-old',
+    {
+      details: {
+        mode: 'single',
+        results: [
+          {
+            index: 0,
+            agent: 'worker',
+            status: 'error',
+            sessionFile: childFile,
+            error: 'LATE_OLD_ERROR',
+            finalOutput: 'LATE_OLD_OUTPUT'
+          }
+        ]
+      }
+    },
+    false
+  )
+  writeStatus(oldDir, {
+    runId: 'late-old-run',
+    sessionId: 'parent-1',
+    toolCallId: 'tc-old',
+    state: 'error',
+    steps: [
+      {
+        agent: 'worker',
+        status: 'error',
+        sessionFile: childFile,
+        error: 'LATE_OLD_STATUS_ERROR',
+        finalOutput: 'LATE_OLD_STATUS_OUTPUT'
+      }
+    ]
+  })
+  t.mock.timers.tick(1_000)
+  await drain()
+  const wireDuring = JSON.stringify(published)
+  for (const marker of ['LATE_OLD_ERROR', 'LATE_OLD_OUTPUT', 'LATE_OLD_STATUS_ERROR', 'LATE_OLD_STATUS_OUTPUT']) {
+    assert.equal(wireDuring.includes(marker), false, marker)
+  }
+  assert.deepEqual(childAnnouncements(published, childId).at(-1)?.state, { state: 'running' })
+
+  writeStatus(newDir, {
+    runId: 'late-new-run',
+    sessionId: 'parent-1',
+    revivedFrom: 'late-old-run',
+    state: 'complete',
+    steps: [
+      {
+        agent: 'worker',
+        status: 'complete',
+        sessionFile: childFile,
+        resolvedModel: { provider: 'anthropic', model: 'claude-sonnet' },
+        tokens: { input: 120, window: 300 },
+        contextLimit: 1_000
+      }
+    ]
+  })
+  t.mock.timers.tick(1_000)
+  await drain()
+  assert.deepEqual(childAnnouncements(published, childId).at(-1)?.state, {
+    state: 'idle',
+    stopReason: 'end_turn'
+  })
+  assert.deepEqual(
+    finalSessionMessages(published, childId).map(message => message.text),
+    ['Initial task', 'second']
+  )
+  assert.equal(
+    childUpdates(published, childId).filter(
+      update => update.sessionUpdate === 'agent_message_chunk' && update.content?.text === 'Second reply'
+    ).length,
+    1
+  )
+})
+
+test('subagents: live resume stops at a hidden boundary before future replies reach the verified round', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const fixture = makeParent(t)
+  const run1 = '11111111-aaaa-bbbb-cccc-999999999999'
+  const run2 = '22222222-aaaa-bbbb-cccc-999999999999'
+  const childFile = writeChild(fixture, 'live-hidden.jsonl', [
+    {
+      type: 'message',
+      id: 'u1',
+      timestamp: '2026-01-01T00:00:12.000Z',
+      message: { role: 'user', content: 'Task: Initial task' }
+    },
+    {
+      type: 'message',
+      id: 'a1',
+      timestamp: '2026-01-01T00:00:13.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Launch reply' }] }
+    }
+  ])
+  const oldDir = makeAsyncDir(t, run1)
+  writeStatus(oldDir, {
+    runId: run1,
+    sessionId: 'parent-1',
+    toolCallId: 'tc-old',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile }]
+  })
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published, pollIntervalMs: 1_000 })
+  t.after(() => tracker.dispose())
+  tracker.onToolStart('tc-old', 'subagent', { agent: 'worker', task: 'Initial task', async: true })
+  tracker.onToolEnd('tc-old', { details: resumeDetails(run1, oldDir) }, false)
+  await drain()
+  const childId = 'subagent:parent-1:tc-old:0'
+
+  appendFileSync(
+    childFile,
+    jsonl(
+      {
+        type: 'message',
+        id: 'u2',
+        timestamp: '2026-01-01T00:00:20.000Z',
+        message: {
+          role: 'user',
+          content: buildRevivalPrompt({ runId: run1, sessionFile: childFile, message: 'second' })
+        }
+      },
+      {
+        type: 'message',
+        id: 'a2',
+        timestamp: '2026-01-01T00:00:21.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Second reply' }] }
+      }
+    )
+  )
+  const newDir = makeAsyncDir(t, run2)
+  writeStatus(newDir, {
+    runId: run2,
+    sessionId: 'parent-1',
+    revivedFrom: run1,
+    state: 'running',
+    steps: [{ agent: 'worker', status: 'running', sessionFile: childFile }]
+  })
+  tracker.onToolStart('tc-resume', 'subagent_resume', { id: run1, message: 'second' })
+  tracker.onToolEnd('tc-resume', { details: resumeDetails(run2, newDir) }, false)
+  await drain()
+  assert.deepEqual(
+    finalSessionMessages(published, childId).map(message => message.text),
+    ['Initial task', 'second']
+  )
+  assert.equal(
+    childUpdates(published, childId).filter(
+      update => update.sessionUpdate === 'agent_message_chunk' && update.content?.text === 'Second reply'
+    ).length,
+    1
+  )
+
+  appendFileSync(
+    childFile,
+    jsonl(
+      {
+        type: 'message',
+        id: 'u3',
+        timestamp: '2026-01-01T00:00:30.000Z',
+        message: {
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: buildRevivalPrompt({ runId: run2, sessionFile: childFile, message: 'third' }),
+              hidden: true
+            }
+          ]
+        }
+      },
+      {
+        type: 'message',
+        id: 'a3',
+        timestamp: '2026-01-01T00:00:31.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'LIVE_FUTURE_HIDDEN_REPLY' }] }
+      }
+    )
+  )
+  writeStatus(newDir, {
+    runId: run2,
+    sessionId: 'parent-1',
+    revivedFrom: run1,
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: childFile, finalOutput: 'Round done' }]
+  })
+  t.mock.timers.tick(1_000)
+  await drain()
+  assert.equal(JSON.stringify(published).includes('LIVE_FUTURE_HIDDEN_REPLY'), false)
+  assert.equal(
+    childUpdates(published, childId).filter(
+      update => update.sessionUpdate === 'agent_message_chunk' && update.content?.text === 'Second reply'
+    ).length,
+    1
+  )
+  assert.deepEqual(childAnnouncements(published, childId).at(-1)?.state, {
+    state: 'idle',
+    stopReason: 'end_turn'
+  })
 })
