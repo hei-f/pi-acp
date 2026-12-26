@@ -7,6 +7,34 @@ export function normalizePiMessageText(content: unknown): string {
     .join('')
 }
 
+export type PiUserReplayBlock = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }
+
+/**
+ * User message content blocks in their original order for session replay.
+ * Keeps text and image blocks; unlike normalizePiMessageText it does not drop images.
+ */
+export function piUserReplayBlocks(content: unknown): PiUserReplayBlock[] {
+  if (typeof content === 'string') return content ? [{ type: 'text', text: content }] : []
+  if (!Array.isArray(content)) return []
+  const blocks: PiUserReplayBlock[] = []
+  for (const raw of content as unknown[]) {
+    if (!raw || typeof raw !== 'object') continue
+    const block = raw as { type?: unknown; text?: unknown; data?: unknown; mimeType?: unknown }
+    if (block.type === 'text' && typeof block.text === 'string' && block.text) {
+      blocks.push({ type: 'text', text: block.text })
+    } else if (
+      block.type === 'image' &&
+      typeof block.data === 'string' &&
+      block.data.trim() &&
+      typeof block.mimeType === 'string' &&
+      block.mimeType.trim()
+    ) {
+      blocks.push({ type: 'image', data: block.data, mimeType: block.mimeType })
+    }
+  }
+  return blocks
+}
+
 export type AssistantReplayChunk = { sessionUpdate: 'agent_message_chunk' | 'agent_thought_chunk'; text: string }
 
 /**
@@ -45,12 +73,16 @@ const HIDDEN_CUSTOM_MESSAGE_TYPES = new Set(['pi-rules-injection', 'pi-rules-nud
  * Clients join adjacent agent chunks, so it is set off as its own paragraph.
  * Automatic rule injections are hidden by their custom type.
  */
+export function isDisplayedCustomMessage(message: unknown): boolean {
+  if (!message || typeof message !== 'object') return false
+  const m = message as { role?: unknown; display?: unknown; customType?: unknown }
+  if (m.role !== 'custom' || m.display !== true) return false
+  return !(typeof m.customType === 'string' && HIDDEN_CUSTOM_MESSAGE_TYPES.has(m.customType))
+}
+
 export function displayedCustomMessageText(message: unknown): string {
-  if (!message || typeof message !== 'object') return ''
-  const m = message as { role?: unknown; display?: unknown; customType?: unknown; content?: unknown }
-  if (m.role !== 'custom' || m.display !== true) return ''
-  if (typeof m.customType === 'string' && HIDDEN_CUSTOM_MESSAGE_TYPES.has(m.customType)) return ''
-  const text = normalizePiMessageText(m.content).trim()
+  if (!isDisplayedCustomMessage(message)) return ''
+  const text = normalizePiMessageText((message as { content?: unknown }).content).trim()
   return text ? `\n\n${text}\n\n` : ''
 }
 

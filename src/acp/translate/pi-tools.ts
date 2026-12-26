@@ -1,4 +1,4 @@
-import type { ToolCallLocation, ToolKind } from '@agentclientprotocol/sdk/unstable'
+import type { ToolCallContent, ToolCallLocation, ToolKind } from '@agentclientprotocol/sdk/unstable'
 import { isAbsolute, resolve as resolvePath } from 'node:path'
 
 export function getToolPath(args: unknown): string | undefined {
@@ -39,6 +39,10 @@ export function toToolKind(toolName: string): ToolKind {
     default:
       return 'other'
   }
+}
+
+export function toolTextContent(text: string): ToolCallContent[] {
+  return [{ type: 'content', content: { type: 'text', text } }]
 }
 
 export function toolResultToText(result: unknown): string {
