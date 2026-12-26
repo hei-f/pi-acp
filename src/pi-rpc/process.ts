@@ -266,11 +266,16 @@ export class PiRpcProcess {
     if (params.fork) args.push('--fork', params.fork.sessionPath, '--session-id', params.fork.sessionId)
 
     // Windows cmd launchers need shell escaping; direct executables use native argv.
-    const start = shouldUseShellForPiCommand(cmd) ? crossSpawn : spawn
+    const shellLaunch = shouldUseShellForPiCommand(cmd)
+    const start = shellLaunch ? crossSpawn : spawn
+    const env = { ...process.env }
+    delete env.PI_ACP_MANAGED_PARENT_PID
+    // The root extension consumes this once and only accepts an exact parent pid match.
+    if (process.platform !== 'win32' && !shellLaunch) env.PI_ACP_MANAGED_PARENT_PID = String(process.pid)
     const child = start(cmd, args, {
       cwd: params.cwd,
       stdio: 'pipe',
-      env: process.env
+      env
     }) as ChildProcessWithoutNullStreams
 
     // Ensure spawn failures (e.g. ENOENT when pi isn't installed) are surfaced as a

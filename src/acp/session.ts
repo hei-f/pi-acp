@@ -33,7 +33,14 @@ import {
 } from './translate/bash.js'
 import { getToolPath, toToolCallLocations, toToolKind, toolResultToText } from './translate/pi-tools.js'
 import { displayedCustomMessageText, isSavedCustomMessage } from './translate/pi-messages.js'
-import { SubagentTracker, isSubagentTool } from './subagents.js'
+import { BackgroundBashTracker, isBackgroundTaskNotificationMessage } from './translate/background-bash.js'
+import type { NotificationRouting } from './translate/notification-routing.js'
+import {
+  SubagentTracker,
+  SubagentNotificationRouter,
+  isSubagentNotificationMessage,
+  subagentToolKind
+} from './subagents.js'
 
 type SessionCreateParams = {
   cwd: string
@@ -317,7 +324,14 @@ export class PiAcpSession {
   private startupInfo: string | null = null
   private announced: boolean
   // `customMessage`: the pi message behind the update, which a session/load replay may already have shown.
-  private readonly heldUpdates: Array<{ sessionId?: string; update: SessionUpdate; customMessage?: unknown }> = []
+  private readonly heldUpdates: Array<{
+    sessionId?: string
+    update: SessionUpdate
+    customMessage?: unknown
+    cardVersion?: number
+  }> = []
+  private cardUpdateCounter = 0
+  private readonly latestCardUpdateVersion = new Map<string, number>()
   private inSubagentReplay = false
   private subagentResumeGate: { promise: Promise<void>; resolve: () => void } | null = null
   private readonly announcedSignal: { promise: Promise<void>; resolve: () => void } = (() => {
@@ -375,6 +389,8 @@ export class PiAcpSession {
   private openExtensionDialogs = 0
   private bashOutputSnapshots = new Map<string, string>()
   private readonly subagentToolCallIds = new Set<string>()
+  private readonly backgroundBash = new BackgroundBashTracker()
+  private readonly subagentNotifications = new SubagentNotificationRouter()
   private readonly subagents: SubagentTracker | null
 
   // Ensure `session/update` notifications are sent in order and can be awaited
@@ -449,11 +465,71 @@ export class PiAcpSession {
     this.unsubscribeExit = this.proc.onExit?.(error => this.fail(error)) ?? (() => {})
   }
 
+  /** Registers a replayed assistant bash tool call that may be a background launch. */
+  backgroundBashReplayToolCall(toolCallId: string, toolName: string, args: unknown): void {
+    this.backgroundBash.onToolStart(toolCallId, toolName, args)
+  }
+
+  /** Translates a replayed bash tool result through the shared background-bash tracker. */
+  backgroundBashReplayLaunch(toolCallId: string, toolName: string, args: unknown, result: unknown, isError: boolean) {
+    this.backgroundBash.onToolStart(toolCallId, toolName, args)
+    return this.backgroundBash.onLaunchEnd(toolCallId, toolName, result, isError)
+  }
+
+  /** Routes a replayed background-task custom message to its original card or a readable summary. */
+  backgroundBashReplayNotification(message: unknown): NotificationRouting {
+    return this.backgroundBash.onNotificationMessage(message, { replay: true })
+  }
+
+  /** Closes replay-only background launches without recorded results and flushes unmatched notices. */
+  backgroundBashReplayEnd(): NotificationRouting {
+    const closed = this.backgroundBash.closeUnresolvedLaunches({ replay: true })
+    this.backgroundBash.discardPendingLaunches()
+    const flushed = this.backgroundBash.flushPendingStash()
+    return { ...flushed, updates: [...closed.updates, ...flushed.updates] }
+  }
+
+  /** Sends replay routing on the same card-version track as live updates to keep the newest snapshot. */
+  async replayNotificationRouting(routing: NotificationRouting): Promise<void> {
+    for (const update of routing.updates) {
+      this.noteCardUpdate(update)
+      await this.conn.sessionUpdate({ sessionId: this.sessionId, update })
+    }
+    for (const text of routing.texts) {
+      await this.conn.sessionUpdate({
+        sessionId: this.sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } }
+      })
+    }
+  }
+
+  /** Registers a replayed subagent card and result for notification routing. */
+  subagentReplayCard(toolCallId: string, args: unknown, result: unknown, toolName = 'subagent'): void {
+    if (!this.subagents) return
+    const toolClass = subagentToolKind(toolName)
+    if (toolClass === 'launch') this.subagentNotifications.markCardAppeared(toolCallId, args)
+    else if (toolClass === 'resume') this.subagentNotifications.markResumeCardAppeared(toolCallId, args)
+    else return
+    this.subagentNotifications.recordLaunchResult(toolCallId, result)
+  }
+
+  /** Routes a replayed subagent notification through the shared notification router. */
+  subagentReplayNotification(message: unknown): NotificationRouting {
+    return this.subagentNotifications.route(message, { replay: true })
+  }
+
+  /** Pre-scans trusted parent history for subagent launch/resume order and boundaries before replay. */
+  prepareSubagentReplay(
+    calls: readonly { toolCallId: string; toolName: string; args: unknown; result: unknown }[]
+  ): void {
+    this.subagents?.prepareReplay(calls)
+  }
+
   /** Replays a recorded `subagent` tool call during `session/load`, in order with the parent's history. */
-  async replaySubagentCall(toolCallId: string, args: unknown, result: unknown): Promise<void> {
+  async replaySubagentCall(toolCallId: string, args: unknown, result: unknown, toolName = 'subagent'): Promise<void> {
     this.inSubagentReplay = true
     try {
-      this.subagents?.replay(toolCallId, args, result)
+      this.subagents?.replay(toolCallId, args, result, toolName)
     } finally {
       this.inSubagentReplay = false
     }
@@ -483,6 +559,9 @@ export class PiAcpSession {
 
   dispose(): void {
     if (this.disposed) return
+    this.latestCardUpdateVersion.clear()
+    this.backgroundBash.clear()
+    this.subagentNotifications.clear()
     this.subagents?.dispose()
     this.disposed = true
     this.cancelRequested = true
@@ -508,6 +587,8 @@ export class PiAcpSession {
 
   private fail(error: Error): void {
     if (this.disposed || this.terminalError) return
+    this.emitRouting(this.backgroundBash.closeUnresolvedLaunches())
+    this.backgroundBash.clear()
     this.subagents?.dispose()
     this.unsubscribeEvents()
     this.unsubscribeExit()
@@ -693,22 +774,41 @@ export class PiAcpSession {
     this.announced = true
     this.sendStartupInfoIfPending()
     const replayed = [...replayedHistory]
-    for (const { sessionId, update: heldUpdate, customMessage } of this.heldUpdates.splice(0)) {
+    const consumedMessages = new Set<unknown>()
+    for (const { sessionId, update: heldUpdate, customMessage, cardVersion } of this.heldUpdates.splice(0)) {
+      if (customMessage && consumedMessages.has(customMessage)) continue
       const saved = customMessage ? replayed.findIndex(m => isSavedCustomMessage(m, customMessage)) : -1
       if (saved !== -1) {
         replayed.splice(saved, 1)
+        if (customMessage) consumedMessages.add(customMessage)
+        continue
+      }
+      const toolCallId = heldUpdate.sessionUpdate === 'tool_call_update' ? heldUpdate.toolCallId : undefined
+      if (cardVersion !== undefined && toolCallId && this.latestCardUpdateVersion.get(toolCallId) !== cardVersion) {
         continue
       }
       if (sessionId === undefined) this.emitImmediate(heldUpdate)
       else this.queueSessionUpdate(sessionId, heldUpdate)
     }
+    this.latestCardUpdateVersion.clear()
     this.announcedSignal.resolve()
   }
 
-  private emitImmediate(update: SessionUpdate, customMessage?: unknown): void {
+  /** Card versions are only needed to drop stale held updates while waiting to announce. */
+  private noteCardUpdate(update: SessionUpdate): number | undefined {
+    if (this.announced || this.disposed) return undefined
+    if (update.sessionUpdate !== 'tool_call_update') return undefined
+    if (!('content' in update) || update.content === undefined) return undefined
+    if (typeof update.toolCallId !== 'string' || !update.toolCallId) return undefined
+    const version = ++this.cardUpdateCounter
+    this.latestCardUpdateVersion.set(update.toolCallId, version)
+    return version
+  }
+
+  private emitImmediate(update: SessionUpdate, customMessage?: unknown, cardVersion?: number): void {
     if (this.disposed) return
     if (!this.announced) {
-      this.heldUpdates.push({ update, customMessage })
+      this.heldUpdates.push({ update, customMessage, ...(cardVersion !== undefined ? { cardVersion } : {}) })
       return
     }
     // Serialize update delivery.
@@ -780,7 +880,7 @@ export class PiAcpSession {
     // Structured events are ordering boundaries. Flush all preceding model
     // text before queueing the event, then start a fresh delta batch afterward.
     this.flushDeltaBuffer()
-    this.emitImmediate(update, customMessage)
+    this.emitImmediate(update, customMessage, this.noteCardUpdate(update))
   }
 
   private emitForSession(sessionId: string, update: SessionUpdate): void {
@@ -914,6 +1014,16 @@ export class PiAcpSession {
     }
   }
 
+  private emitRouting(routing: NotificationRouting, customMessage?: unknown): void {
+    for (const update of routing.updates) this.emit(update)
+    routing.texts.forEach((text, index) => {
+      this.emit(
+        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
+        routing.textMessages?.[index] ?? customMessage
+      )
+    })
+  }
+
   private emitBashToolCall(params: {
     sessionUpdate: 'tool_call' | 'tool_call_update'
     toolCallId: string
@@ -1007,6 +1117,7 @@ export class PiAcpSession {
     this.bashToolCallIds.delete(toolCallId)
     this.bashOutputSnapshots.delete(toolCallId)
     this.subagentToolCallIds.delete(toolCallId)
+    this.backgroundBash.discardPendingLaunch(toolCallId)
   }
 
   private startTurn(t: QueuedTurn): void {
@@ -1061,9 +1172,15 @@ export class PiAcpSession {
         this.usageVersion++
         void this.refreshContextUsage()
         const message = ev.message
-        const customText = displayedCustomMessageText(message)
-        if (customText) {
-          this.emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: customText } }, message)
+        if (isBackgroundTaskNotificationMessage(message)) {
+          this.emitRouting(this.backgroundBash.onNotificationMessage(message), message)
+        } else if (this.subagents && isSubagentNotificationMessage(message)) {
+          this.emitRouting(this.subagentNotifications.route(message, { replay: false }), message)
+        } else {
+          const customText = displayedCustomMessageText(message)
+          if (customText) {
+            this.emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: customText } }, message)
+          }
         }
         if (
           !this.pendingTurn ||
@@ -1202,6 +1319,7 @@ export class PiAcpSession {
         const toolCallId = String((ev as any).toolCallId ?? crypto.randomUUID())
         const toolName = String((ev as any).toolName ?? 'tool')
         const args = (ev as any).args
+        this.backgroundBash.onToolStart(toolCallId, toolName, args)
         this.toolCallsAwaitingOutput.add(toolCallId)
         let line: number | undefined
 
@@ -1271,7 +1389,12 @@ export class PiAcpSession {
           })
         }
 
-        if (this.subagents && isSubagentTool(toolName)) this.subagentToolCallIds.add(toolCallId)
+        const subagentClass = this.subagents ? subagentToolKind(toolName) : null
+        if (subagentClass === 'launch' || subagentClass === 'resume' || subagentClass === 'management') {
+          this.subagentToolCallIds.add(toolCallId)
+          if (subagentClass === 'launch') this.subagentNotifications.markCardAppeared(toolCallId, args)
+          else if (subagentClass === 'resume') this.subagentNotifications.markResumeCardAppeared(toolCallId, args)
+        }
         this.subagents?.onToolStart(toolCallId, toolName, args)
         break
       }
@@ -1313,6 +1436,13 @@ export class PiAcpSession {
         const result = (ev as any).result
         const isError = Boolean((ev as any).isError)
         if (this.bashToolCallIds.has(toolCallId)) {
+          const toolName = 'bash'
+          const background = this.backgroundBash.onLaunchEnd(toolCallId, toolName, result, isError)
+          if (background.kind === 'background') {
+            this.emitRouting({ updates: background.updates, texts: [] })
+            this.cleanupToolCall(toolCallId)
+            break
+          }
           this.emitBashOutputUpdate({
             toolCallId,
             status: isError ? 'failed' : 'completed',
@@ -1362,6 +1492,9 @@ export class PiAcpSession {
           ...(hideRawOutput ? {} : { rawOutput: result })
         })
 
+        if (this.subagents && this.subagentToolCallIds.has(toolCallId)) {
+          this.subagentNotifications.recordLaunchResult(toolCallId, result)
+        }
         this.subagents?.onToolEnd(toolCallId, result, isError)
         this.cleanupToolCall(toolCallId)
         break
@@ -1489,7 +1622,9 @@ export class PiAcpSession {
       }
 
       case 'agent_settled': {
+        this.emitRouting(this.backgroundBash.flushPendingStash())
         this.failUnfinishedToolCalls()
+        this.backgroundBash.discardPendingLaunches()
         if (this.untrackedRun) {
           this.untrackedRun = false
           if (!this.pendingTurn) this.startNextQueuedTurn()

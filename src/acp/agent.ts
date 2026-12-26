@@ -28,15 +28,21 @@ import {
   type ForkSessionResponse
 } from '@agentclientprotocol/sdk/unstable'
 import { getAuthMethods } from './auth.js'
-import { clientSupportsSubagents, isSubagentTool } from './subagents.js'
+import {
+  clientSupportsSubagents,
+  isSubagentNotificationMessage,
+  isSubagentTool,
+  subagentToolKind
+} from './subagents.js'
 import type { AcpClient } from './connection.js'
 import { SessionManager, type PiAcpSession } from './session.js'
 import { SessionStore } from './session-store.js'
 import type { FormElicitationSupport } from './extension-ui-form.js'
 import { PiRpcProcess, PiRpcSpawnError } from '../pi-rpc/process.js'
 import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
-import { displayedCustomMessageText, piAssistantReplayChunks, normalizePiMessageText } from './translate/pi-messages.js'
-import { toToolCallLocations, toToolKind, toolResultToText } from './translate/pi-tools.js'
+import { displayedCustomMessageText, piAssistantReplayChunks, piUserReplayBlocks } from './translate/pi-messages.js'
+import { toToolCallLocations, toToolKind, toolResultToText, toolTextContent } from './translate/pi-tools.js'
+import type { NotificationRouting } from './translate/notification-routing.js'
 import {
   bashCommand,
   bashExitCode,
@@ -48,6 +54,7 @@ import {
   isBashTool
 } from './translate/bash.js'
 import { promptToPiMessage, promptToSessionTitle } from './translate/prompt.js'
+import { isBackgroundTaskNotificationMessage } from './translate/background-bash.js'
 import { parseCommandArgs } from './slash-commands.js'
 import { getAgentDir, getEnableSkillCommands, getQuietStartup } from './pi-settings.js'
 import { parsePiCommands, toAvailableCommands, type PiCommand } from './pi-commands.js'
@@ -1118,41 +1125,130 @@ export class PiAcpAgent {
       // A toolResult message carries only the output; the call's arguments live on the assistant
       // message's toolCall block with the same id. Keep them so replayed tool calls show what ran.
       const toolInputs = new Map<string, unknown>()
+      const resultToolCallIds = new Set<string>()
+      for (const m of messages) {
+        if (String(m?.role ?? '') === 'assistant' && Array.isArray(m?.content)) {
+          for (const block of m.content) {
+            if (block?.type === 'toolCall' && typeof block.id === 'string') {
+              toolInputs.set(block.id, block.arguments)
+            }
+          }
+        }
+        if (String(m?.role ?? '') === 'toolResult' && typeof m?.toolCallId === 'string') {
+          resultToolCallIds.add(m.toolCallId)
+        }
+      }
+      if (opts.replayHistory && typeof session.prepareSubagentReplay === 'function') {
+        const replayCalls = messages.flatMap((m: any) => {
+          if (String(m?.role ?? '') !== 'toolResult') return []
+          const toolCallId = typeof m?.toolCallId === 'string' ? m.toolCallId : ''
+          if (!toolCallId) return []
+          const toolName = typeof m?.toolName === 'string' && m.toolName ? m.toolName : 'tool'
+          return [
+            {
+              toolCallId,
+              toolName,
+              args: toolInputs.get(toolCallId) ?? (m as any)?.args,
+              result: m
+            }
+          ]
+        })
+        session.prepareSubagentReplay(replayCalls)
+      }
+      const emittedOrphanToolCalls = new Set<string>()
+      let userMessageSeq = 0
+      const replayRouting = async (routing: NotificationRouting): Promise<void> => {
+        if (typeof session.replayNotificationRouting === 'function') {
+          await session.replayNotificationRouting(routing)
+          return
+        }
+        for (const update of routing.updates) {
+          await this.conn.sessionUpdate({ sessionId: session.sessionId, update })
+        }
+        for (const text of routing.texts) {
+          await this.conn.sessionUpdate({
+            sessionId: session.sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } }
+          })
+        }
+      }
 
       for (const m of messages) {
         const role = String(m?.role ?? '')
 
         if (role === 'user') {
-          const text = normalizePiMessageText(m?.content)
-          if (text) {
+          const blocks = piUserReplayBlocks(m?.content)
+          if (blocks.length > 0) {
+            userMessageSeq += 1
+            const messageId = `user-message-${userMessageSeq}`
+            for (const block of blocks) {
+              await this.conn.sessionUpdate({
+                sessionId: session.sessionId,
+                update: {
+                  sessionUpdate: 'user_message_chunk',
+                  messageId,
+                  content: block.type === 'text' ? { type: 'text', text: block.text } : block
+                }
+              })
+            }
+          }
+        }
+
+        if (isBackgroundTaskNotificationMessage(m) && typeof session.backgroundBashReplayNotification === 'function') {
+          await replayRouting(session.backgroundBashReplayNotification(m))
+        } else if (
+          this.supportsSubagents &&
+          isSubagentNotificationMessage(m) &&
+          typeof session.subagentReplayNotification === 'function'
+        ) {
+          await replayRouting(session.subagentReplayNotification(m))
+        } else {
+          const customText = displayedCustomMessageText(m)
+          if (customText) {
             await this.conn.sessionUpdate({
               sessionId: session.sessionId,
-              update: {
-                sessionUpdate: 'user_message_chunk',
-                content: { type: 'text', text }
-              }
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: customText } }
             })
           }
         }
 
-        const customText = displayedCustomMessageText(m)
-        if (customText) {
-          await this.conn.sessionUpdate({
-            sessionId: session.sessionId,
-            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: customText } }
-          })
-        }
-
         if (role === 'assistant') {
+          const orphanCalls: Array<{ id: string; name: string; arguments: unknown }> = []
           for (const block of Array.isArray(m?.content) ? m.content : []) {
-            if (block?.type === 'toolCall' && typeof block.id === 'string') {
-              toolInputs.set(block.id, block.arguments)
+            if (block?.type !== 'toolCall' || typeof block.id !== 'string') continue
+            toolInputs.set(block.id, block.arguments)
+            const name = typeof block.name === 'string' && block.name ? block.name : 'tool'
+            if (
+              typeof block.name === 'string' &&
+              resultToolCallIds.has(block.id) &&
+              typeof session.backgroundBashReplayToolCall === 'function'
+            ) {
+              session.backgroundBashReplayToolCall(block.id, block.name, block.arguments)
+            }
+            if (!resultToolCallIds.has(block.id) && !emittedOrphanToolCalls.has(block.id)) {
+              orphanCalls.push({ id: block.id, name, arguments: block.arguments })
             }
           }
           for (const { sessionUpdate, text } of piAssistantReplayChunks(m?.content)) {
             await this.conn.sessionUpdate({
               sessionId: session.sessionId,
               update: { sessionUpdate, content: { type: 'text', text } }
+            })
+          }
+          for (const call of orphanCalls) {
+            emittedOrphanToolCalls.add(call.id)
+            const isBash = isBashTool(call.name)
+            await this.conn.sessionUpdate({
+              sessionId: session.sessionId,
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId: call.id,
+                title: isBash ? (bashCommand(call.arguments) ?? call.name) : call.name,
+                kind: toToolKind(call.name),
+                status: 'failed',
+                locations: toToolCallLocations(call.name, call.arguments, params.cwd),
+                rawInput: call.arguments ?? null
+              }
             })
           }
         }
@@ -1165,19 +1261,33 @@ export class PiAcpAgent {
           const isBash = isBashTool(toolName)
 
           if (isBash) {
+            const launchArgs = toolInput ?? (m as any)?.args
+            const bashCard = (status: 'in_progress' | 'failed' | 'completed') => ({
+              sessionUpdate: 'tool_call' as const,
+              toolCallId,
+              title: bashCommand(toolInput) ?? bashCommand(m) ?? toolName,
+              kind: 'execute' as const,
+              status,
+              rawInput: toolInput ?? null,
+              content: bashTerminalContent(toolCallId),
+              _meta: bashTerminalInfoMeta(toolCallId, params.cwd)
+            })
+            const background =
+              typeof session.backgroundBashReplayLaunch === 'function'
+                ? session.backgroundBashReplayLaunch(toolCallId, toolName, launchArgs, m, isError)
+                : ({ kind: 'foreground' } as const)
+            if (background.kind === 'background') {
+              await this.conn.sessionUpdate({
+                sessionId: session.sessionId,
+                update: bashCard('in_progress')
+              })
+              await replayRouting({ updates: background.updates, texts: [] })
+              continue
+            }
             const text = bashResultText(m)
             await this.conn.sessionUpdate({
               sessionId: session.sessionId,
-              update: {
-                sessionUpdate: 'tool_call',
-                toolCallId,
-                title: bashCommand(toolInput) ?? bashCommand(m) ?? toolName,
-                kind: 'execute',
-                status: isError ? 'failed' : 'completed',
-                rawInput: toolInput ?? null,
-                content: bashTerminalContent(toolCallId),
-                _meta: bashTerminalInfoMeta(toolCallId, params.cwd)
-              }
+              update: bashCard(isError ? 'failed' : 'completed')
             })
 
             await this.conn.sessionUpdate({
@@ -1195,7 +1305,8 @@ export class PiAcpAgent {
             continue
           }
 
-          const subagentTool = this.supportsSubagents && isSubagentTool(toolName)
+          const subagentKind = subagentToolKind(toolName)
+          const subagentTracked = this.supportsSubagents && subagentKind !== null
           // Create a synthetic ACP tool call to render historic tool usage.
           await this.conn.sessionUpdate({
             sessionId: session.sessionId,
@@ -1207,7 +1318,7 @@ export class PiAcpAgent {
               status: isError ? 'failed' : 'completed',
               locations: toToolCallLocations(toolName, toolInput, params.cwd),
               rawInput: toolInput ?? null,
-              ...(subagentTool ? {} : { rawOutput: m })
+              ...(subagentTracked ? {} : { rawOutput: m })
             }
           })
 
@@ -1218,15 +1329,24 @@ export class PiAcpAgent {
               sessionUpdate: 'tool_call_update',
               toolCallId,
               status: isError ? 'failed' : 'completed',
-              content: text ? [{ type: 'content', content: { type: 'text', text } }] : null,
-              ...(subagentTool ? {} : { rawOutput: m })
+              content: text ? toolTextContent(text) : null,
+              ...(subagentTracked ? {} : { rawOutput: m })
             }
           })
 
-          if (opts.replayHistory && isSubagentTool(toolName)) {
+          if (subagentTracked) {
+            if (typeof session.subagentReplayCard === 'function') {
+              session.subagentReplayCard(toolCallId, toolInput, m, toolName)
+            }
+            if (opts.replayHistory) await session.replaySubagentCall(toolCallId, toolInput, m, toolName)
+          } else if (opts.replayHistory && isSubagentTool(toolName)) {
             await session.replaySubagentCall(toolCallId, toolInput, m)
           }
         }
+      }
+
+      if (opts.replayHistory && typeof session.backgroundBashReplayEnd === 'function') {
+        await replayRouting(session.backgroundBashReplayEnd())
       }
 
       // pi's own output since the restore, e.g. an extension's session_start message, follows the
