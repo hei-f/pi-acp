@@ -255,3 +255,5 @@ Project layout:
 ## License
 
 MIT (see [LICENSE](LICENSE)).
+
+The upstream and third-party material retains its original licenses, including [MIT](LICENSE). Original contributions to this fork for which hei-f owns the copyright are subject to [MITNC-1.0](LICENSE-MITNC), within the scope stated there. Earlier grants remain unaffected.
