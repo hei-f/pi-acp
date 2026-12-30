@@ -8,45 +8,8 @@ import {
   metadataFromAssistantMessage,
   metadataFromRow,
   metadataSnapshotFromState,
-  subagentMetadataCardCreate,
-  subagentMetadataCardTitle,
-  subagentMetadataCardId,
-  subagentFooterConfigOptions,
-  subagentMetadataCardText,
-  subagentMetadataCardUpdate
+  subagentFooterConfigOptions
 } from '../../src/acp/subagent-metadata.js'
-
-test('subagent-metadata: unknown and known states render fixed read-only cards per child', () => {
-  assert.equal(subagentMetadataCardText({}), 'Model: unknown\nContext: unknown')
-  assert.equal(
-    subagentMetadataCardText({ model: 'openai/gpt', used: 123 }),
-    'Model: openai/gpt\nContext: 123 tokens (window unknown)'
-  )
-  assert.equal(
-    subagentMetadataCardText({ model: 'openai/gpt', size: 200_000 }),
-    'Model: openai/gpt\nContext: unknown / 200000 tokens'
-  )
-  assert.equal(
-    subagentMetadataCardText({ model: 'openai/gpt', used: 123, size: 200_000 }),
-    'Model: openai/gpt\nContext: 123 / 200000 tokens'
-  )
-
-  const create = subagentMetadataCardCreate('subagent:parent:tc:0', {}) as any
-  assert.equal(create.sessionUpdate, 'tool_call')
-  assert.equal(create.toolCallId, subagentMetadataCardId('subagent:parent:tc:0'))
-  assert.equal(create.toolCallId, 'subagent-metadata:subagent:parent:tc:0')
-  assert.equal(create.title, 'Model and context · unknown · uncertain context')
-  assert.equal(create.kind, 'other')
-  assert.equal(create.status, 'completed')
-  assert.equal(create.content[0].content.text, 'Model: unknown\nContext: unknown')
-
-  const update = subagentMetadataCardUpdate('subagent:parent:tc:0', { model: 'openai/gpt', used: 5, size: 10 }) as any
-  assert.equal(update.sessionUpdate, 'tool_call_update')
-  assert.equal(update.toolCallId, create.toolCallId)
-  assert.equal(update.title, 'Model and context · openai/gpt · 5/10')
-  assert.equal(update.content[0].content.text, 'Model: openai/gpt\nContext: 5 / 10 tokens')
-  assert.notEqual(subagentMetadataCardId('subagent:parent:tc:0'), subagentMetadataCardId('subagent:parent:tc:1'))
-})
 
 test('subagent-metadata: async status uses resolved model, launch fallback, window and explicit capacity only', () => {
   const launch = metadataFromRow({ model: 'anthropic/claude', status: 'running' }, 'status')!
@@ -54,7 +17,7 @@ test('subagent-metadata: async status uses resolved model, launch fallback, wind
   assert.equal(launch.modelActual, false)
   let merged = mergeSubagentMetadata(undefined, launch)
   assert.equal(merged.changed, true)
-  assert.equal(subagentMetadataCardText(merged.state), 'Model: anthropic/claude\nContext: unknown')
+  assert.equal(merged.state.model, 'anthropic/claude')
 
   const resolved = metadataFromRow(
     {
@@ -327,9 +290,6 @@ test('subagent-metadata: foreground result startup model never overrides observe
   const afterJsonl = mergeSubagentMetadata(fromJsonl.state, metadataFromRow({ model: 'configured/model' }, 'result')!)
   assert.equal(afterJsonl.changed, false)
   assert.equal(afterJsonl.state.model, 'provider/jsonl-actual')
-
-  const title = subagentMetadataCardTitle({ model: 'provider/jsonl-actual', used: 15, size: 200_000 })
-  assert.equal(title, 'Model and context · provider/jsonl-actual · 15/200000')
 })
 
 test('subagent-metadata: footer token counts use decimal k/m units, one decimal and promote 1000k to 1m', () => {
@@ -390,4 +350,28 @@ test('subagent-metadata: footer options render [Context, Model] with fixed IDs a
   assert.equal((before[1] as any).options[0].value, (after[1] as any).options[0].value)
   assert.equal((before[0] as any).currentValue, (before[0] as any).options[0].value)
   assert.equal((before[1] as any).currentValue, (before[1] as any).options[0].value)
+})
+
+test('subagent-metadata: observed thinking supersedes launch settings and ignores hidden or invalid values', () => {
+  const initial = metadataFromRow({ model: 'gpt', thinking: 'low' }, 'progress')!
+  const started = mergeSubagentMetadata(undefined, initial).state
+  assert.equal(started.thinking, 'low')
+  const reply = metadataFromAssistantMessage({ role: 'assistant', model: 'gpt', thinkingLevel: 'xhigh' })!
+  const observed = mergeSubagentMetadata(started, reply).state
+  assert.equal(metadataSnapshotFromState(observed, 'jsonl')?.thinking, 'xhigh')
+  const final = metadataFromRow({ model: 'gpt', thinking: 'low' }, 'result')!
+  assert.equal(mergeSubagentMetadata(observed, final).state.thinking, 'xhigh')
+  assert.equal(metadataFromRow({ hidden: true, thinking: 'high' }, 'status'), undefined)
+  assert.equal(metadataFromRow({ thinking: 'private reasoning' }, 'status')?.thinking, undefined)
+  const changed = mergeSubagentMetadata(observed, metadataFromRow({ thinking: 'off', turnCount: 2 }, 'status')!)
+  assert.equal(changed.changed, true)
+  assert.equal(changed.state.thinking, 'off')
+  assert.match(JSON.stringify(subagentFooterConfigOptions(changed.state)), /Model: gpt · Thinking: off/)
+})
+
+test('subagent-metadata: unnamed and redacted agents have no type in the footer', () => {
+  for (const agent of [undefined, '', 'subagent', 'unknown', '[redacted]']) {
+    assert.equal(subagentFooterConfigOptions({}, agent), null)
+    assert.equal(subagentFooterConfigOptions({ model: 'gpt' }, agent)?.length, 2)
+  }
 })

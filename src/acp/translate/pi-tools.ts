@@ -1,7 +1,7 @@
 import type { ToolCallContent, ToolCallLocation, ToolKind } from '@agentclientprotocol/sdk/unstable'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import { basename, dirname, isAbsolute, resolve as resolvePath } from 'node:path'
+import { basename, dirname, isAbsolute, relative, resolve as resolvePath, sep } from 'node:path'
 
 export function getToolPath(args: unknown): string | undefined {
   const record = args as { path?: unknown; file_path?: unknown } | null | undefined
@@ -10,15 +10,21 @@ export function getToolPath(args: unknown): string | undefined {
   return undefined
 }
 
-export function toToolCallTitle(toolName: string, locations: ToolCallLocation[] | undefined): string {
+export function toToolCallTitle(
+  toolName: string,
+  locations: ToolCallLocation[] | undefined,
+  projectCwd: string
+): string {
   const path = locations?.[0]?.path
   if (toolName !== 'read' || !path) return toolName
 
   // Zed renders the title as Markdown. Keep paths literal and on one line.
   const label = (text: string) => text.replace(/[\r\n\t]+/g, ' ').replace(/[\\`*_[\]<>]/g, '\\$&')
   const skill = basename(path) === 'SKILL.md' ? basename(dirname(path)) : undefined
-  if (skill) return `read skill ${label(skill)} · ${label(path)}`
-  return `read ${label(path)}`
+  const rel = relative(projectCwd, path)
+  const inside = rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+  const displayPath = label(inside ? rel.split(sep).join('/') || '.' : path)
+  return skill ? `read skill ${label(skill)} · ${displayPath}` : `read ${displayPath}`
 }
 
 export function toToolCallLocations(

@@ -1,6 +1,6 @@
-import { isAbsolute, resolve as resolvePath } from 'node:path'
+import { isAbsolute, parse, resolve as resolvePath } from 'node:path'
 import { asRecord, hasHiddenMarker, isHiddenRecord, stripRedactedText } from './subagent-text.js'
-import { presentEditDiff } from './subagent-tool-presentation.js'
+import { isVisibleDiffPath, presentEditDiff } from './subagent-tool-presentation.js'
 
 export const WRITE_EVIDENCE_ENTRY_TYPE = 'write-evidence'
 
@@ -11,7 +11,6 @@ export const MAX_WRITE_EVIDENCE_PENDING = 16
 /** Maximum combined serialized bytes of pending evidence records in one round. */
 export const MAX_WRITE_EVIDENCE_ROUND_BYTES = 256 * 1024
 
-const URI_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:/
 const DIGEST_HEX = /^[a-f0-9]{64}$/
 const EVIDENCE_KEYS = new Set([
   'version',
@@ -38,26 +37,9 @@ export type WriteEvidenceRecord = {
   serializedBytes: number
 }
 
-function hasControlCharacter(text: string): boolean {
-  for (const char of text) {
-    const code = char.codePointAt(0) ?? 0
-    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return true
-  }
-  return false
-}
-
-function isVisibleEvidencePath(value: unknown): value is string {
-  if (typeof value !== 'string' || !value || value !== value.trim()) return false
-  if (hasControlCharacter(value)) return false
-  if (value.startsWith('~') || value.startsWith('//') || value.includes('\\')) return false
-  if (URI_SCHEME.test(value)) return false
-  if (stripRedactedText(value) !== value) return false
-  return true
-}
-
 function isValidResolvedPath(value: unknown): value is string {
-  if (!isVisibleEvidencePath(value) || !isAbsolute(value)) return false
-  return resolvePath(value) === value && value !== '/'
+  if (!isVisibleDiffPath(value) || !isAbsolute(value)) return false
+  return resolvePath(value) === value && value !== parse(value).root
 }
 
 function byteLength(text: string): number {
@@ -92,8 +74,9 @@ export function parseWriteEvidenceEntry(
   if (!sessionId || sessionId !== expectedSessionId) return undefined
   const toolCallId = typeof data.toolCallId === 'string' && data.toolCallId.trim() ? data.toolCallId : undefined
   if (!toolCallId || toolCallId.length > 256) return undefined
-  if (!isVisibleEvidencePath(data.path) || !isValidResolvedPath(data.resolvedPath)) return undefined
-  if (isAbsolute(data.path) && resolvePath(data.path) !== data.resolvedPath) return undefined
+  if (!isVisibleDiffPath(data.path) || !isValidResolvedPath(data.resolvedPath)) return undefined
+  const root = parse(data.resolvedPath).root
+  if (isAbsolute(data.path) && resolvePath(root, data.path) !== data.resolvedPath) return undefined
   if (typeof data.inputDigest !== 'string' || !DIGEST_HEX.test(data.inputDigest)) return undefined
 
   if (data.kind === 'create') {
@@ -117,7 +100,7 @@ export function parseWriteEvidenceEntry(
     if (typeof data.patch !== 'string' || data.newText !== undefined) return undefined
     if (!data.patch || byteLength(data.patch) > MAX_WRITE_EVIDENCE_BYTES) return undefined
     if (stripRedactedText(data.patch) !== data.patch) return undefined
-    const diffs = presentEditDiff(data.patch, data.resolvedPath, '/')
+    const diffs = presentEditDiff(data.patch, data.resolvedPath, root)
     if (!diffs || diffs.length === 0) return undefined
     return {
       version: 1,

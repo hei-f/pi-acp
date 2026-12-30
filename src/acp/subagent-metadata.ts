@@ -1,17 +1,7 @@
-import type { SessionConfigOption, SessionUpdate } from '@agentclientprotocol/sdk/unstable'
-import {
-  asRecord,
-  isHiddenRecord,
-  nonEmptyString,
-  safeDisplayText,
-  safeSingleLineLabel,
-  singleLineText
-} from './subagent-text.js'
+import type { SessionConfigOption } from '@agentclientprotocol/sdk/unstable'
+import { asRecord, isHiddenRecord, nonEmptyString, safeDisplayText, safeSingleLineLabel } from './subagent-text.js'
 
-export const SUBAGENT_METADATA_CARD_TITLE = 'Model and context'
-export const SUBAGENT_METADATA_CARD_ID_PREFIX = 'subagent-metadata:'
 export const MAX_MODEL_LABEL_CHARS = 120
-export const MAX_METADATA_TITLE_CHARS = 160
 export const SUBAGENT_FOOTER_CONTEXT_CONFIG_ID = 'subagent_context'
 export const SUBAGENT_FOOTER_MODEL_CONFIG_ID = 'subagent_model'
 const SUBAGENT_FOOTER_CONTEXT_VALUE_ID = 'context'
@@ -22,6 +12,7 @@ export type SubagentMetadataSource = 'status' | 'progress' | 'result' | 'jsonl'
 export type SubagentMetadataSnapshot = {
   model?: string
   modelActual?: boolean
+  thinking?: string
   used?: number
   size?: number
   source?: SubagentMetadataSource
@@ -33,9 +24,10 @@ type FieldSource = { rank: number; sequence?: number }
 export type SubagentMetadataState = {
   model?: string
   modelActual?: boolean
+  thinking?: string
   used?: number
   size?: number
-  sources?: Partial<Record<'model' | 'used' | 'size', FieldSource>>
+  sources?: Partial<Record<'model' | 'thinking' | 'used' | 'size', FieldSource>>
   lastSequence?: number
 }
 
@@ -73,6 +65,10 @@ function sanitizeModelLabel(value: unknown): string | undefined {
   return safeSingleLineLabel(text, MAX_MODEL_LABEL_CHARS)
 }
 
+export function thinkingLevel(value: unknown): string | undefined {
+  return typeof value === 'string' && /^(off|minimal|low|medium|high|xhigh|max)$/.test(value) ? value : undefined
+}
+
 function qualifiedModel(model: unknown, provider: unknown): string | undefined {
   const name = sanitizeModelLabel(model)
   if (!name) return undefined
@@ -103,7 +99,7 @@ function acceptField(
 
 /**
  * Merges one metadata snapshot without letting empty, hidden, or older data overwrite visible
- * values. Returns `changed` only when the visible model/context values change.
+ * values. Returns `changed` only when the visible footer values change.
  */
 export function mergeSubagentMetadata(
   current: SubagentMetadataState | undefined,
@@ -138,6 +134,15 @@ export function mergeSubagentMetadata(
       next.modelActual = actual || (base.model === model && currentActual)
       next.sources = { ...next.sources, model: { rank, ...(sequence !== undefined ? { sequence } : {}) } }
     }
+  }
+
+  const thinking = thinkingLevel(snapshot.thinking)
+  // Foreground results retain the launch setting even when replies use a different level.
+  const thinkingRank = snapshot.source === 'result' || snapshot.modelActual === false ? 1 : rank
+  if (thinking && acceptField(base.sources?.thinking, base.thinking !== undefined, thinkingRank, sequence)) {
+    if (base.thinking !== thinking) changed = true
+    next.thinking = thinking
+    next.sources = { ...next.sources, thinking: { rank: thinkingRank, sequence } }
   }
 
   const used = nonNegativeInt(snapshot.used)
@@ -177,6 +182,9 @@ function metadataFieldsFromRecord(
   source: SubagentMetadataSource
 ): SubagentMetadataSnapshot {
   const snapshot: SubagentMetadataSnapshot = { source }
+  const thinking =
+    thinkingLevel(record.thinkingLevel) ?? thinkingLevel(record.thinking) ?? thinkingLevel(record.launchThinking)
+  if (thinking) snapshot.thinking = thinking
   const resolved = resolvedModelName(record.resolvedModel)
   const model = sanitizeModelLabel(record.model)
   const launchModel = sanitizeModelLabel(record.launchModel)
@@ -261,6 +269,7 @@ export function metadataFromAssistantMessage(message: unknown): SubagentMetadata
   if (!record || record.role !== 'assistant') return undefined
   const model = qualifiedModel(record.model, record.provider)
   if (!model) return undefined
+  const thinking = thinkingLevel(record.thinkingLevel)
   const usage = visibleRecord(record.usage)
   const input = nonNegativeInt(usage?.input ?? usage?.inputTokens)
   const cacheRead = nonNegativeInt(usage?.cacheRead ?? usage?.cacheReadTokens)
@@ -268,6 +277,7 @@ export function metadataFromAssistantMessage(message: unknown): SubagentMetadata
   return {
     model,
     modelActual: true,
+    ...(thinking ? { thinking } : {}),
     ...(used !== undefined ? { used } : {}),
     source: 'jsonl'
   }
@@ -285,73 +295,14 @@ export function metadataSnapshotFromState(
     snapshot.model = model
     snapshot.modelActual = state.modelActual ?? true
   }
+  if (state.thinking) snapshot.thinking = state.thinking
   const used = nonNegativeInt(state.used)
   if (used !== undefined) snapshot.used = used
   const size = positiveInt(state.size)
   if (size !== undefined) snapshot.size = size
-  return snapshot.model || snapshot.used !== undefined || snapshot.size !== undefined ? snapshot : undefined
-}
-
-export function subagentMetadataCardId(childSessionId: string): string {
-  return `${SUBAGENT_METADATA_CARD_ID_PREFIX}${childSessionId}`
-}
-
-function cardValues(state: SubagentMetadataState): {
-  model: string
-  used: number | undefined
-  size: number | undefined
-} {
-  const model = sanitizeModelLabel(state.model) ?? 'unknown'
-  const used = nonNegativeInt(state.used)
-  const size = positiveInt(state.size)
-  return { model, used, size }
-}
-
-export function subagentMetadataCardText(state: SubagentMetadataState): string {
-  const { model, used, size } = cardValues(state)
-  let context: string
-  if (used !== undefined && size !== undefined) {
-    context = `${used} / ${size} tokens`
-  } else if (used !== undefined) {
-    context = `${used} tokens (window unknown)`
-  } else if (size !== undefined) {
-    context = `unknown / ${size} tokens`
-  } else {
-    context = 'unknown'
-  }
-  return `Model: ${model}\nContext: ${context}`
-}
-
-/** Short collapsed-card title so the default-collapsed child card shows the real summary. */
-export function subagentMetadataCardTitle(state: SubagentMetadataState): string {
-  const { model, used, size } = cardValues(state)
-  let context: string
-  if (used !== undefined && size !== undefined) context = `${used}/${size}`
-  else if (used !== undefined) context = `${used} tokens`
-  else if (size !== undefined) context = `window ${size}`
-  else context = 'uncertain context'
-  const title = `${SUBAGENT_METADATA_CARD_TITLE} · ${model} · ${context}`
-  return safeSingleLineLabel(singleLineText(title), MAX_METADATA_TITLE_CHARS) ?? SUBAGENT_METADATA_CARD_TITLE
-}
-
-export function subagentMetadataCardCreate(childSessionId: string, state: SubagentMetadataState): SessionUpdate {
-  return {
-    sessionUpdate: 'tool_call',
-    toolCallId: subagentMetadataCardId(childSessionId),
-    title: subagentMetadataCardTitle(state),
-    kind: 'other',
-    status: 'completed',
-    content: [{ type: 'content', content: { type: 'text', text: subagentMetadataCardText(state) } }]
-  }
-}
-
-export function subagentMetadataCardUpdate(childSessionId: string, state: SubagentMetadataState): SessionUpdate {
-  return {
-    sessionUpdate: 'tool_call_update',
-    toolCallId: subagentMetadataCardId(childSessionId),
-    title: subagentMetadataCardTitle(state),
-    content: [{ type: 'content', content: { type: 'text', text: subagentMetadataCardText(state) } }]
-  }
+  return snapshot.model || snapshot.thinking || snapshot.used !== undefined || snapshot.size !== undefined
+    ? snapshot
+    : undefined
 }
 
 function formatTenths(tenths: number): string {
@@ -386,30 +337,45 @@ function footerValues(state: SubagentMetadataState): { model: string; context: s
   } else {
     context = 'unknown'
   }
-  return { model: `Model: ${model ?? 'unknown'}`, context: `Context: ${context}` }
+  const level = thinkingLevel(state.thinking)
+  const suffix = level ? ` · Thinking: ${level}` : ''
+  return { model: `Model: ${model ?? 'unknown'}${suffix}`, context: `Context: ${context}` }
 }
 
-/**
- * Builds the full read-only child footer array. Zed reverses read-only config options, so Context
- * precedes Model here to display Model first. Returns null until at least one trusted value exists.
- */
-export function subagentFooterConfigOptions(state: SubagentMetadataState): SessionConfigOption[] | null {
+// Zed displays read-only config options in reverse order.
+export function subagentFooterConfigOptions(
+  state: SubagentMetadataState,
+  agent?: string
+): SessionConfigOption[] | null {
+  const options: SessionConfigOption[] = []
   const values = footerValues(state)
-  if (!values) return null
-  return [
-    {
+  if (values) {
+    options.push(
+      {
+        type: 'select',
+        id: SUBAGENT_FOOTER_CONTEXT_CONFIG_ID,
+        name: 'Context',
+        currentValue: SUBAGENT_FOOTER_CONTEXT_VALUE_ID,
+        options: [{ value: SUBAGENT_FOOTER_CONTEXT_VALUE_ID, name: values.context }]
+      },
+      {
+        type: 'select',
+        id: SUBAGENT_FOOTER_MODEL_CONFIG_ID,
+        name: 'Model',
+        currentValue: SUBAGENT_FOOTER_MODEL_VALUE_ID,
+        options: [{ value: SUBAGENT_FOOTER_MODEL_VALUE_ID, name: values.model }]
+      }
+    )
+  }
+  const type = safeSingleLineLabel(agent)
+  if (type && type !== 'subagent' && type !== 'unknown') {
+    options.push({
       type: 'select',
-      id: SUBAGENT_FOOTER_CONTEXT_CONFIG_ID,
-      name: 'Context',
-      currentValue: SUBAGENT_FOOTER_CONTEXT_VALUE_ID,
-      options: [{ value: SUBAGENT_FOOTER_CONTEXT_VALUE_ID, name: values.context }]
-    },
-    {
-      type: 'select',
-      id: SUBAGENT_FOOTER_MODEL_CONFIG_ID,
-      name: 'Model',
-      currentValue: SUBAGENT_FOOTER_MODEL_VALUE_ID,
-      options: [{ value: SUBAGENT_FOOTER_MODEL_VALUE_ID, name: values.model }]
-    }
-  ]
+      id: 'subagent_type',
+      name: 'Agent',
+      currentValue: 'agent',
+      options: [{ value: 'agent', name: `Agent: ${type}` }]
+    })
+  }
+  return options.length ? options : null
 }

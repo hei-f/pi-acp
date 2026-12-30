@@ -1,3 +1,4 @@
+import { linkedFile } from '../helpers/links.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
@@ -8,12 +9,12 @@ import {
   mkdtempSync,
   realpathSync,
   rmSync,
-  symlinkSync,
   unlinkSync,
   writeFileSync
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import {
   absolutePathString,
   asRecord,
@@ -229,9 +230,9 @@ test('subagent-transcript: ChildTranscript keeps visible assistant text and filt
   const toolCall = updates[1] as any
   assert.equal(toolCall.sessionUpdate, 'tool_call')
   assert.equal(toolCall.toolCallId, 'tc-1')
-  assert.equal(toolCall.title, 'read /work/src/a.ts')
+  assert.equal(toolCall.title, 'read src/a.ts')
   assert.equal(toolCall.kind, 'read')
-  assert.deepEqual(toolCall.locations, [{ path: '/work/src/a.ts', line: 4 }])
+  assert.deepEqual(toolCall.locations, [{ path: resolve('/work', 'src/a.ts'), line: 4 }])
   assert.deepEqual(toolCall.rawInput, { path: 'src/a.ts', offset: 4 })
   assert.equal(JSON.stringify(updates).includes('SECRET'), false)
 })
@@ -432,7 +433,7 @@ test('subagent-transcript: read results use safe language fences for code paths 
     },
     '/work'
   ) as any[]
-  assert.deepEqual(call[0].locations, [{ path: '/work/src/a.ts', line: 5 }])
+  assert.deepEqual(call[0].locations, [{ path: resolve('/work', 'src/a.ts'), line: 5 }])
   assert.deepEqual(call[0].rawInput, { path: 'src/a.ts', offset: 5 })
 
   const codeResult = transcript.translate(
@@ -840,7 +841,7 @@ test('subagent-transcript: path containment and canonical path helpers', () => {
   assert.equal(isPathInside('/a/b', '/a/bc'), false)
   assert.equal(isPathInside('/a/b', '/a/c'), false)
   assert.equal(isPathInside('/a/b', '/a/b/../c'), false)
-  assert.equal(canonicalPath('/path/that/does/not/exist'), '/path/that/does/not/exist')
+  assert.equal(canonicalPath('/path/that/does/not/exist'), resolve('/path/that/does/not/exist'))
 })
 
 test('subagent-transcript: resolveParentSessionTrust validates the parent file header and session root', t => {
@@ -914,8 +915,7 @@ test('subagent-transcript: resolveTrustedChildSessionFile checks ownership and c
   const outside = tempRoot(t, 'pi-acp-childtrust-out-')
   const outsideFile = join(outside, 'outside.jsonl')
   writeChild(outsideFile, parentSessionFile, workCwd)
-  const link = join(sessionRoot, 'run-0', 'link.jsonl')
-  symlinkSync(outsideFile, link)
+  const link = linkedFile(outsideFile, join(sessionRoot, 'run-0', 'link.jsonl'))
   assert.equal(resolveTrustedChildSessionFile(link, trust), undefined)
 
   // 位于可信目录但没有 parentSession、parentSession 错属或无 header 的文件都不可信。
@@ -1120,8 +1120,7 @@ test('subagent-transcript: ChildSessionTailer handles truncation, replacement an
   const nestedDir = join(sessionRoot, 'run-0', 'nested-dir')
   mkdirSync(nestedDir, { recursive: true })
   assert.deepEqual(new ChildSessionTailer(canonicalPath(nestedDir), { cwd: workCwd, trust }).read(), [])
-  const link = join(sessionRoot, 'run-0', 'link.jsonl')
-  symlinkSync(childFile, link)
+  const link = linkedFile(childFile, join(sessionRoot, 'run-0', 'link.jsonl'))
   assert.deepEqual(new ChildSessionTailer(link, { cwd: workCwd, trust }).read(), [])
   const outside = tempRoot(t, 'pi-acp-tailer-out-')
   const outsideFile = join(outside, 'outside.jsonl')
@@ -1196,12 +1195,36 @@ test('subagent-transcript: read titles identify skill directories and omit hidde
     calls.map(call => ('title' in call ? call.title : undefined)),
     [
       'read skill bigfish · /skills/bigfish/SKILL.md',
-      'read skill fishpond · /skills/fishpond/SKILL.md',
-      'read /skills/fishpond/docs/SKILL.md.bak',
+      'read skill fishpond · SKILL.md',
+      'read docs/SKILL.md.bak',
       'read'
     ]
   )
   assert.ok(!JSON.stringify(calls).includes('SECRET'))
+})
+
+test('subagent-transcript: read titles use the project root independently of the child working directory', () => {
+  const calls = fallbackTranscript(
+    {
+      messages: [
+        {
+          role: 'assistant',
+          content: [
+            { type: 'toolCall', id: 'child', name: 'read', arguments: { path: 'file.ts' } },
+            { type: 'toolCall', id: 'internal', name: 'read', arguments: { path: '/project/..config/a.ts' } },
+            { type: 'toolCall', id: 'sibling', name: 'read', arguments: { path: '/project-other/a.ts' } }
+          ]
+        }
+      ]
+    },
+    '/project/packages',
+    undefined,
+    '/project'
+  )
+  assert.deepEqual(
+    calls.map(call => 'title' in call && call.title),
+    ['read packages/file.ts', 'read ..config/a.ts', 'read /project-other/a.ts']
+  )
 })
 
 test('pi-tools: path, location and kind helpers cover read and write tool inputs', async () => {
@@ -1212,15 +1235,20 @@ test('pi-tools: path, location and kind helpers cover read and write tool inputs
   assert.equal(getToolPath(null), undefined)
 
   assert.deepEqual(toToolCallLocations('read', { path: '~/skills/demo/SKILL.md' }, '/work'), [
-    { path: join(homedir(), 'skills/demo/SKILL.md') }
+    { path: `${homedir()}/skills/demo/SKILL.md` }
   ])
-  assert.deepEqual(toToolCallLocations('read', { path: 'file:///work/a%20b.ts' }, '/work'), [{ path: '/work/a b.ts' }])
+  const file = resolve('/work', 'a b.ts')
+  assert.deepEqual(toToolCallLocations('read', { path: pathToFileURL(file).href }, '/work'), [{ path: file }])
   assert.equal(toToolCallLocations('read', { path: 'file:///bad%ZZ' }, '/work'), undefined)
   assert.equal(toToolCallLocations('read', {}, '/work'), undefined)
-  assert.deepEqual(toToolCallLocations('read', { path: 'a.ts', offset: 3 }, '/work'), [{ path: '/work/a.ts', line: 3 }])
+  assert.deepEqual(toToolCallLocations('read', { path: 'a.ts', offset: 3 }, '/work'), [
+    { path: resolve('/work', 'a.ts'), line: 3 }
+  ])
   assert.deepEqual(toToolCallLocations('read', { path: '/abs/a.ts', offset: 0 }, '/work'), [{ path: '/abs/a.ts' }])
-  assert.deepEqual(toToolCallLocations('write', { file_path: 'b.ts' }, '/work', 9), [{ path: '/work/b.ts', line: 9 }])
-  assert.deepEqual(toToolCallLocations('edit', { path: 'c.ts' }, '/work'), [{ path: '/work/c.ts' }])
+  assert.deepEqual(toToolCallLocations('write', { file_path: 'b.ts' }, '/work', 9), [
+    { path: resolve('/work', 'b.ts'), line: 9 }
+  ])
+  assert.deepEqual(toToolCallLocations('edit', { path: 'c.ts' }, '/work'), [{ path: resolve('/work', 'c.ts') }])
 
   assert.equal(toToolKind('read'), 'read')
   assert.equal(toToolKind('write'), 'edit')
@@ -1238,7 +1266,7 @@ test('subagent-transcript: successful edit results convert real Pi patch hunks i
     '/work'
   )
   const inputs = (transcript as any).toolInputs as Map<string, any>
-  assert.deepEqual(inputs.get('edit-1'), { kind: 'edit', path: '/work/src/a.ts' })
+  assert.deepEqual(inputs.get('edit-1'), { kind: 'edit', path: resolve('/work/src/a.ts') })
   assert.equal(JSON.stringify([...inputs.values()]).includes('SECRET_REQUEST'), false)
 
   // Shape produced by Pi edit's generateEditDiff for a single-hunk edit.
@@ -1256,7 +1284,7 @@ test('subagent-transcript: successful edit results convert real Pi patch hunks i
   assert.deepEqual(updates[0].content, [
     {
       type: 'diff',
-      path: '/work/src/a.ts',
+      path: resolve('/work/src/a.ts'),
       oldText: 'one\ntwo\nthree\n',
       newText: 'one\nTWO\nthree\n'
     }
@@ -1275,13 +1303,13 @@ test('subagent-transcript: successful edit results convert real Pi patch hunks i
   assert.deepEqual(multiUpdates[0].content, [
     {
       type: 'diff',
-      path: '/work/src/a.ts',
+      path: resolve('/work/src/a.ts'),
       oldText: 'line1\nline2\nline3\nline4\nline5\n',
       newText: 'LINE1\nline2\nline3\nline4\nline5\n'
     },
     {
       type: 'diff',
-      path: '/work/src/a.ts',
+      path: resolve('/work/src/a.ts'),
       oldText: 'line16\nline17\nline18\nline19\nline20\n',
       newText: 'line16\nline17\nline18\nline19\nLINE20\n'
     }
@@ -1341,7 +1369,7 @@ test('subagent-transcript: edit patch parsing preserves EOF newlines, zero sides
     assert.equal(updates[0]?.status, 'completed', scenario.name)
     assert.deepEqual(
       updates[0]?.content,
-      [{ type: 'diff', path: '/work/src/a.ts', oldText: scenario.oldText, newText: scenario.newText }],
+      [{ type: 'diff', path: resolve('/work/src/a.ts'), oldText: scenario.oldText, newText: scenario.newText }],
       scenario.name
     )
   }
@@ -1365,7 +1393,7 @@ test('subagent-transcript: edit diffs use actual fuzzy patch lines instead of re
   assert.deepEqual(updates[0].content, [
     {
       type: 'diff',
-      path: '/work/fuzzy.txt',
+      path: resolve('/work/fuzzy.txt'),
       oldText: 'FULLWIDTH: ＡＢＣ１２３\n',
       newText: 'FULLWIDTH: ascii replacement\n'
     }
@@ -1383,7 +1411,7 @@ test('subagent-transcript: edit diffs use actual fuzzy patch lines instead of re
   assert.deepEqual(spacedUpdates[0].content, [
     {
       type: 'diff',
-      path: '/work/src/a.ts',
+      path: resolve('/work/src/a.ts'),
       oldText: 'line one   \nline two\n',
       newText: 'line one\nLINE TWO\n'
     }
@@ -1425,7 +1453,7 @@ test('subagent-transcript: edit patch paths cross-check the call path without re
     const updates = transcript.translate(editResultMessage('edit-path', { patch }), cwd) as any[]
     assert.deepEqual(
       updates[0].content,
-      [{ type: 'diff', path: scenario.expectedPath, oldText: 'a\n', newText: 'b\n' }],
+      [{ type: 'diff', path: resolve(scenario.expectedPath), oldText: 'a\n', newText: 'b\n' }],
       JSON.stringify(scenario)
     )
   }
@@ -1455,14 +1483,15 @@ test('subagent-transcript: edit patch paths cross-check the call path without re
       patch: '--- https://example.test/a.ts\n+++ https://example.test/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n'
     },
     {
-      callPath: 'src\\a.ts',
-      patch: '--- src\\a.ts\n+++ src\\a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n'
-    },
-    {
       callPath: '//server/share/a.ts',
       patch: '--- //server/share/a.ts\n+++ //server/share/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n'
     }
   ]
+  if (process.platform !== 'win32')
+    rejected.push({
+      callPath: 'src\\a.ts',
+      patch: '--- src\\a.ts\n+++ src\\a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n'
+    })
   for (const scenario of rejected) {
     const transcript = new ChildTranscript()
     transcript.translate(editCallMessage('edit-bad-path', scenario.callPath), cwd)
@@ -1708,15 +1737,15 @@ test('subagent-transcript: edit patch exact reachable limits are accepted with o
     (_, index) => `@@ -${index + 1},1 +${index + 1},1 @@\n-a\n+b\n`
   ).join('')
   const exactHunkPatch = `${header}${hunkRows}`
-  const quotePayload = '"'.repeat(65_516)
-  const exactJsonPatch = `${header}@@ -1,2 +1,2 @@\n ${quotePayload}\n-x\n+yAAA\n`
+  const diffPath = resolve('/work/src/a.ts')
+  const baseDiff = [{ type: 'diff', path: diffPath, oldText: '\nx\n', newText: '\ny\n' }]
+  const available = MAX_EDIT_DIFF_BYTES - Buffer.byteLength(JSON.stringify(baseDiff))
+  // Each quote is escaped twice, once in oldText and once in newText.
+  const quotePayload = '"'.repeat(Math.floor(available / 4))
+  const replacement = 'y' + 'A'.repeat(available % 4)
+  const exactJsonPatch = `${header}@@ -1,2 +1,2 @@\n ${quotePayload}\n-x\n+${replacement}\n`
   const exactJsonExpected = [
-    {
-      type: 'diff',
-      path: '/work/src/a.ts',
-      oldText: `${quotePayload}\nx\n`,
-      newText: `${quotePayload}\nyAAA\n`
-    }
+    { type: 'diff', path: diffPath, oldText: `${quotePayload}\nx\n`, newText: `${quotePayload}\n${replacement}\n` }
   ]
   const fixtures = [
     {
@@ -1725,7 +1754,7 @@ test('subagent-transcript: edit patch exact reachable limits are accepted with o
       expected: [
         {
           type: 'diff',
-          path: '/work/src/a.ts',
+          path: resolve('/work/src/a.ts'),
           oldText: '',
           newText: `${inputPayload}\n`
         }
@@ -1738,7 +1767,7 @@ test('subagent-transcript: edit patch exact reachable limits are accepted with o
       expected: [
         {
           type: 'diff',
-          path: '/work/src/a.ts',
+          path: resolve('/work/src/a.ts'),
           oldText: '',
           newText: 'x\n'.repeat(lineBodyCount)
         }
@@ -1750,7 +1779,7 @@ test('subagent-transcript: edit patch exact reachable limits are accepted with o
       patch: exactHunkPatch,
       expected: Array.from({ length: MAX_EDIT_PATCH_HUNKS }, () => ({
         type: 'diff',
-        path: '/work/src/a.ts',
+        path: resolve('/work/src/a.ts'),
         oldText: 'a\n',
         newText: 'b\n'
       })),
@@ -2264,7 +2293,7 @@ function writeEvidenceEntries(
   const sessionId = options.sessionId ?? 'child-1'
   const toolCallId = options.toolCallId ?? 'write-e1'
   const path = options.path ?? 'out.txt'
-  const resolvedPath = options.resolvedPath ?? `/work/${path}`
+  const resolvedPath = options.resolvedPath ?? resolve('/work', path)
   const content = options.content ?? 'new content\n'
   const callId = options.callId ?? 'a1'
   const evidenceId = options.evidenceId ?? 'e1'
@@ -2324,7 +2353,7 @@ function writeUpdateEvidenceEntries(
     sessionId: 'child-1',
     toolCallId: 'write-e1',
     path: 'out.txt',
-    resolvedPath: '/work/out.txt',
+    resolvedPath: resolve('/work/out.txt'),
     kind: 'update',
     inputDigest: digest(content),
     patch
@@ -2349,13 +2378,59 @@ function tailEntries(file: string, parentFile: string, _root: string, entries: u
   return tailer.read(true)
 }
 
+test('subagent-transcript: write evidence accepts native local paths and rejects non-local or ambiguous paths', t => {
+  const root = tempRoot(t, 'pi-acp-write-evidence-path-')
+  const { parentSessionFile, sessionRoot } = makeParent(root)
+  const local = [join('src', 'out.txt'), resolve('/work/src/out.txt')]
+  const rejected = [
+    'file:///work/src/out.txt',
+    '//server/share/out.txt',
+    '\\\\server\\share\\out.txt',
+    '\\\\?\\C:\\out.txt'
+  ]
+  if (process.platform === 'win32') {
+    local.push('D:/work/src/out.txt', 'D:\\work\\src\\out.txt')
+    rejected.push(
+      'C:out.txt',
+      'C://server/share',
+      '\\/server/share',
+      '\\\\.\\NUL',
+      'src\\CON.txt',
+      'src/out.txt:stream'
+    )
+  } else {
+    rejected.push('src\\out.txt', 'D:/work/src/out.txt')
+  }
+  for (const [index, path] of [...local, ...rejected].entries()) {
+    const updates = tailEntries(
+      join(sessionRoot, String(index) + '.jsonl'),
+      parentSessionFile,
+      root,
+      writeEvidenceEntries({ path })
+    )
+    const result = updates.find(update => update.sessionUpdate === 'tool_call_update')
+    assert.ok(result?.sessionUpdate === 'tool_call_update')
+    if (index < local.length) {
+      assert.deepEqual(
+        result.content,
+        [{ type: 'diff', path: resolve('/work', path), oldText: null, newText: 'new content\n' }],
+        path
+      )
+    } else {
+      assertWritePreview(result, 'new content\n')
+    }
+  }
+})
+
 test('subagent-transcript: trusted child write evidence renders create as a green diff', t => {
   const root = tempRoot(t, 'pi-acp-write-evidence-create-')
   const { parentSessionFile, sessionRoot } = makeParent(root)
   const updates = tailEntries(join(sessionRoot, 'create-child.jsonl'), parentSessionFile, root, writeEvidenceEntries())
   const result = updates.find((update: any) => update.sessionUpdate === 'tool_call_update') as any
   assert.equal(result.status, 'completed')
-  assert.deepEqual(result.content, [{ type: 'diff', path: '/work/out.txt', oldText: null, newText: 'new content\n' }])
+  assert.deepEqual(result.content, [
+    { type: 'diff', path: resolve('/work/out.txt'), oldText: null, newText: 'new content\n' }
+  ])
 })
 
 test('subagent-transcript: write evidence renders update hunks and keeps an existing empty file oldText empty', t => {
@@ -2368,7 +2443,7 @@ test('subagent-transcript: write evidence renders update hunks and keeps an exis
     sessionId: 'child-1',
     toolCallId: 'write-e1',
     path: 'out.txt',
-    resolvedPath: '/work/out.txt',
+    resolvedPath: resolve('/work/out.txt'),
     kind: 'update',
     inputDigest: digest('keep\nnew\n'),
     patch
@@ -2376,7 +2451,7 @@ test('subagent-transcript: write evidence renders update hunks and keeps an exis
   const updates = tailEntries(join(sessionRoot, 'update-child.jsonl'), parentSessionFile, root, entries)
   const result = updates.find((update: any) => update.sessionUpdate === 'tool_call_update') as any
   assert.deepEqual(result.content, [
-    { type: 'diff', path: '/work/out.txt', oldText: 'keep\nold\n', newText: 'keep\nnew\n' }
+    { type: 'diff', path: resolve('/work/out.txt'), oldText: 'keep\nold\n', newText: 'keep\nnew\n' }
   ])
 
   const emptyEntries = writeEvidenceEntries({ content: 'new\n' })
@@ -2385,14 +2460,16 @@ test('subagent-transcript: write evidence renders update hunks and keeps an exis
     sessionId: 'child-1',
     toolCallId: 'write-e1',
     path: 'out.txt',
-    resolvedPath: '/work/out.txt',
+    resolvedPath: resolve('/work/out.txt'),
     kind: 'update',
     inputDigest: digest('new\n'),
     patch: '--- /work/out.txt\n+++ /work/out.txt\n@@ -0,0 +1,1 @@\n+new\n'
   }
   const emptyUpdates = tailEntries(join(sessionRoot, 'empty-child.jsonl'), parentSessionFile, root, emptyEntries)
   const emptyResult = emptyUpdates.find((update: any) => update.sessionUpdate === 'tool_call_update') as any
-  assert.deepEqual(emptyResult.content, [{ type: 'diff', path: '/work/out.txt', oldText: '', newText: 'new\n' }])
+  assert.deepEqual(emptyResult.content, [
+    { type: 'diff', path: resolve('/work/out.txt'), oldText: '', newText: 'new\n' }
+  ])
 })
 
 test('subagent-transcript: mismatched update new side is rejected despite matching input digest', t => {
@@ -2458,7 +2535,7 @@ test('subagent-transcript: update hunk validation enforces newStart/newCount bou
     )
   )
   assert.deepEqual((noNewline.find((update: any) => update.sessionUpdate === 'tool_call_update') as any).content, [
-    { type: 'diff', path: '/work/out.txt', oldText: 'old', newText: 'new' }
+    { type: 'diff', path: resolve('/work/out.txt'), oldText: 'old', newText: 'new' }
   ])
 
   const nonEofHunk = tailEntries(
@@ -2468,7 +2545,7 @@ test('subagent-transcript: update hunk validation enforces newStart/newCount bou
     writeUpdateEvidenceEntries('A\nb\nc', '--- /work/out.txt\n+++ /work/out.txt\n@@ -1,1 +1,1 @@\n-a\n+A\n')
   )
   assert.deepEqual((nonEofHunk.find((update: any) => update.sessionUpdate === 'tool_call_update') as any).content, [
-    { type: 'diff', path: '/work/out.txt', oldText: 'a\n', newText: 'A\n' }
+    { type: 'diff', path: resolve('/work/out.txt'), oldText: 'a\n', newText: 'A\n' }
   ])
 
   const emptyNew = tailEntries(
@@ -2478,7 +2555,7 @@ test('subagent-transcript: update hunk validation enforces newStart/newCount bou
     writeUpdateEvidenceEntries('', '--- /work/out.txt\n+++ /work/out.txt\n@@ -1,1 +0,0 @@\n-old\n')
   )
   assert.deepEqual((emptyNew.find((update: any) => update.sessionUpdate === 'tool_call_update') as any).content, [
-    { type: 'diff', path: '/work/out.txt', oldText: 'old\n', newText: '' }
+    { type: 'diff', path: resolve('/work/out.txt'), oldText: 'old\n', newText: '' }
   ])
 })
 
@@ -2534,7 +2611,7 @@ test('subagent-transcript: fabricated, hidden, wrong-path, wrong-session and out
       name: 'wrong path',
       mutate: entries => {
         entries[1].data.path = 'other.txt'
-        entries[1].data.resolvedPath = '/work/other.txt'
+        entries[1].data.resolvedPath = resolve('/work/other.txt')
         return entries
       }
     },
@@ -2586,7 +2663,7 @@ test('subagent-transcript: fabricated, hidden, wrong-path, wrong-session and out
           sessionId: 'child-1',
           toolCallId: 'write-e1',
           path: 'out.txt',
-          resolvedPath: '/work/out.txt',
+          resolvedPath: resolve('/work/out.txt'),
           kind: 'update',
           inputDigest: digest('new content\n'),
           patch: 'not a patch'
@@ -2659,7 +2736,7 @@ test('subagent-transcript: duplicate tool call ids and oversized or over-count e
         sessionId: 'child-1',
         toolCallId: `orphan-call-${index}`,
         path: 'out.txt',
-        resolvedPath: '/work/out.txt',
+        resolvedPath: resolve('/work/out.txt'),
         kind: 'create',
         inputDigest: digest('new\n'),
         newText: 'new\n'
@@ -2680,7 +2757,7 @@ test('subagent-transcript: duplicate tool call ids and oversized or over-count e
   ) as any
   assert.equal(lateResult?.status, 'completed')
   assert.deepEqual(lateResult.content, [
-    { type: 'diff', path: '/work/out.txt', oldText: null, newText: 'new content\n' }
+    { type: 'diff', path: resolve('/work/out.txt'), oldText: null, newText: 'new content\n' }
   ])
 })
 
@@ -2713,8 +2790,8 @@ test('subagent-transcript: same path writes and separate revival rounds keep evi
   assert.deepEqual(
     results.map(result => result.content),
     [
-      [{ type: 'diff', path: '/work/out.txt', oldText: null, newText: 'first\n' }],
-      [{ type: 'diff', path: '/work/out.txt', oldText: null, newText: 'second\n' }]
+      [{ type: 'diff', path: resolve('/work/out.txt'), oldText: null, newText: 'first\n' }],
+      [{ type: 'diff', path: resolve('/work/out.txt'), oldText: null, newText: 'second\n' }]
     ]
   )
 
@@ -2779,6 +2856,6 @@ test('subagent-transcript: same path writes and separate revival rounds keep evi
     (update: any) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === 'write-round-two'
   ) as any
   assert.deepEqual(freshResult.content, [
-    { type: 'diff', path: '/work/out.txt', oldText: null, newText: 'round two\n' }
+    { type: 'diff', path: resolve('/work/out.txt'), oldText: null, newText: 'round two\n' }
   ])
 })

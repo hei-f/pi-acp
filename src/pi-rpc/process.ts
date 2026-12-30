@@ -2,7 +2,13 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import * as readline from 'node:readline'
 import { StringDecoder } from 'node:string_decoder'
 import crossSpawn from 'cross-spawn'
-import { getPiCommand, piNotFoundMessage, resolvePiCommand, shouldUseShellForPiCommand } from './command.js'
+import {
+  getPiCommand,
+  npmPiLaunch,
+  piNotFoundMessage,
+  resolvePiCommand,
+  shouldUseShellForPiCommand
+} from './command.js'
 
 export class PiRpcSpawnError extends Error {
   /** Underlying spawn error code, e.g. ENOENT, EACCES */
@@ -266,13 +272,16 @@ export class PiRpcProcess {
     if (params.fork) args.push('--fork', params.fork.sessionPath, '--session-id', params.fork.sessionId)
 
     // Windows cmd launchers need shell escaping; direct executables use native argv.
-    const shellLaunch = shouldUseShellForPiCommand(cmd)
+    const npmLaunch = npmPiLaunch(cmd)
+    if (npmLaunch) args.unshift(npmLaunch.cli)
+    const executable = npmLaunch?.node ?? cmd
+    const shellLaunch = shouldUseShellForPiCommand(executable)
     const start = shellLaunch ? crossSpawn : spawn
     const env = { ...process.env }
     delete env.PI_ACP_MANAGED_PARENT_PID
     // The root extension consumes this once and only accepts an exact parent pid match.
-    if (process.platform !== 'win32' && !shellLaunch) env.PI_ACP_MANAGED_PARENT_PID = String(process.pid)
-    const child = start(cmd, args, {
+    if (!shellLaunch) env.PI_ACP_MANAGED_PARENT_PID = String(process.pid)
+    const child = start(executable, args, {
       cwd: params.cwd,
       stdio: 'pipe',
       env

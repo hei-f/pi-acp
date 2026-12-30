@@ -501,7 +501,7 @@ test('PiAcpSession: a declining select option is typed reject_once', async () =>
 test('PiAcpSession: execution fills the streamed read title from the SKILL.md directory', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()
-  const session = newSession(conn, proc)
+  newSession(conn, proc)
   proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_start', id: 't1', toolName: 'read' } })
   proc.emit({
     type: 'tool_execution_start',
@@ -512,7 +512,7 @@ test('PiAcpSession: execution fills the streamed read title from the SKILL.md di
   await tick()
   assert.deepEqual(
     conn.updates.map(({ update }) => ('title' in update ? update.title : undefined)),
-    ['read', `read skill review · ${resolve(session.cwd, 'skills/review/SKILL.md')}`]
+    ['read', 'read skill review · skills/review/SKILL.md']
   )
 })
 
@@ -534,7 +534,7 @@ test('PiAcpSession: emits tool locations from pi path args', async () => {
 
   assert.equal(conn.updates.length, 1)
   assert.equal(conn.updates[0]!.update.sessionUpdate, 'tool_call')
-  assert.equal((conn.updates[0]!.update as any).title, `read ${resolve(process.cwd(), 'src/acp/session.ts')}`)
+  assert.equal((conn.updates[0]!.update as any).title, 'read src/acp/session.ts')
   assert.deepEqual((conn.updates[0]!.update as any).locations, [{ path: resolve(process.cwd(), 'src/acp/session.ts') }])
 })
 
@@ -583,10 +583,7 @@ for (const { name, toolName, offset, line } of [
         assert.fail('Expected a tool call update')
       }
       if (toolName === 'read')
-        assert.equal(
-          update.title,
-          ['read', undefined, `read ${join(cwd, 'README.org')}`, `read ${join(cwd, 'README.org')}`][index]
-        )
+        assert.equal(update.title, ['read', undefined, 'read README.org', 'read README.org'][index])
       // Locations are sent once the arguments are complete: from toolcall_end on.
       const expected =
         line === undefined ? [{ path: join(cwd, 'README.org') }] : [{ path: join(cwd, 'README.org'), line }]

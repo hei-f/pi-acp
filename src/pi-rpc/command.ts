@@ -1,6 +1,6 @@
-import { statSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { platform } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 
 export function defaultPiCommand(): string {
   return platform() === 'win32' ? 'pi.cmd' : 'pi'
@@ -50,4 +50,24 @@ export function resolvePiCommand(cmd: string, env: NodeJS.ProcessEnv = process.e
     }
   }
   return null
+}
+
+// The standard npm shim inserts cmd.exe between the adapter and Pi. Launch that same CLI
+// directly so Pi can verify its parent PID. Leave custom launchers in control of their argv.
+export function npmPiLaunch(cmd: string): { node: string; cli: string } | undefined {
+  if (platform() !== 'win32' || !isAbsolute(cmd) || basename(cmd).toLowerCase() !== 'pi.cmd') return
+  try {
+    if (statSync(cmd).size > 4096) return
+    const shim = readFileSync(cmd, 'utf8').trim()
+    const match = shim.match(
+      /(?:^|\n)endLocal & goto #_undefined_# 2>NUL \|\| title %COMSPEC% & "%_prog%"\s+"%dp0%\\(node_modules\\@earendil-works\\pi-coding-agent\\dist\\(?:bundle\\)?cli\.js)" %\*$/i
+    )
+    if (!match || !shim.startsWith('@ECHO off') || !shim.includes('SET "_prog=node"')) return
+    const cli = join(dirname(cmd), match[1]!)
+    if (!statSync(cli).isFile()) return
+    const node = join(dirname(cmd), 'node.exe')
+    return { node: statSync(node, { throwIfNoEntry: false })?.isFile() ? node : process.execPath, cli }
+  } catch {
+    return
+  }
 }

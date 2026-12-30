@@ -1,5 +1,5 @@
 import type { ToolCallContent } from '@agentclientprotocol/sdk/unstable'
-import { extname, isAbsolute, resolve as resolvePath } from 'node:path'
+import { extname, resolve as resolvePath } from 'node:path'
 import { getToolPath } from './translate/pi-tools.js'
 import { asRecord, hasHiddenMarker, safeDisplayText, singleLineText, stripRedactedText } from './subagent-text.js'
 
@@ -131,14 +131,23 @@ function hasControlCharacter(text: string): boolean {
   return false
 }
 
+/** Shared by edit calls, patch headers and write evidence. Only local paths are eligible. */
+export function isVisibleDiffPath(value: unknown): value is string {
+  if (typeof value !== 'string' || !value || value !== value.trim()) return false
+  if (hasControlCharacter(value) || value.startsWith('~') || stripRedactedText(value) !== value) return false
+  if (process.platform !== 'win32') {
+    return !value.startsWith('//') && !value.includes('\\') && !URI_SCHEME.test(value)
+  }
+  // Allow a local drive prefix, but reject UNC, device namespaces, streams and drive-relative paths.
+  const path = value.replaceAll('\\', '/').replace(/^[A-Za-z]:(?=\/)/, '')
+  if (path.startsWith('//') || path.includes(':')) return false
+  return !/(?:^|\/)(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:[./]|$)/i.test(path)
+}
+
 function resolveVisibleEditPath(rawPath: unknown, cwd: string): string | undefined {
-  if (typeof rawPath !== 'string') return undefined
-  if (!rawPath || rawPath !== rawPath.trim()) return undefined
-  if (hasControlCharacter(rawPath)) return undefined
-  if (rawPath.startsWith('~') || rawPath.startsWith('//') || rawPath.includes('\\')) return undefined
-  if (URI_SCHEME.test(rawPath)) return undefined
-  if (stripRedactedText(rawPath) !== rawPath) return undefined
-  return isAbsolute(rawPath) ? resolvePath(rawPath) : resolvePath(cwd, rawPath)
+  if (!isVisibleDiffPath(rawPath)) return undefined
+  const resolved = resolvePath(cwd, rawPath)
+  return isVisibleDiffPath(resolved) ? resolved : undefined
 }
 
 /** Retains only a validated, resolved path from visible edit call arguments. */

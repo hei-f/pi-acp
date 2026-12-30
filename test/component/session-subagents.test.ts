@@ -370,10 +370,9 @@ test('component: PiAcpSession streams parallel subagents with distinct IDs and n
   const firstChildUpdates = childUpdates(conn, childIds[0]!)
   assert.deepEqual(
     firstChildUpdates.map(update => update.sessionUpdate),
-    ['tool_call', 'session_message', 'agent_message_chunk', 'tool_call', 'tool_call_update']
+    ['config_option_update', 'session_message', 'agent_message_chunk', 'tool_call', 'tool_call_update']
   )
-  assert.equal(firstChildUpdates[0].toolCallId, `subagent-metadata:${childIds[0]}`)
-  assert.equal(firstChildUpdates[0].content[0].content.text, 'Model: unknown\nContext: unknown')
+  assert.equal(firstChildUpdates[0].configOptions[0].options[0].name, 'Agent: worker')
   assert.equal(firstChildUpdates[1].senderSessionId, 'parent-1')
   assert.equal(firstChildUpdates[1].recipientSessionId, childIds[0])
   assert.equal(firstChildUpdates[1].content[0].text, 'same')
@@ -4286,7 +4285,7 @@ test('component: PiAcpAgent loadSession replays a resume chain in separate windo
         assert.equal(footer.length, 1)
         assert.deepEqual(
           footer[0].configOptions.map((option: { options: { name: string }[] }) => option.options[0]!.name),
-          [`Context: ${index === 1 ? 400 : 500} / 1k tokens`, 'Model: anthropic/claude-sonnet']
+          [`Context: ${index === 1 ? 400 : 500} / 1k tokens`, 'Model: anthropic/claude-sonnet', 'Agent: worker']
         )
       }
       return { messages, replies }
@@ -4492,7 +4491,7 @@ test('component: replayed resume rounds keep each old message and native edit di
   assert.equal(JSON.stringify(conn.updates).includes('reviving a previous subagent'), false)
 })
 
-test('component: child metadata cards stay isolated per child and only update when visible values change', async t => {
+test('component: child footers isolate thinking levels and model changes across simultaneous runs', async t => {
   const fixture = makeFixture(t, 'parent-meta')
   const childA = writeChildFile(fixture, 'meta-a.jsonl', [
     { type: 'message', id: 'ua', timestamp: '2026-01-01T00:00:12.000Z', message: { role: 'user', content: 'Task A' } }
@@ -4510,6 +4509,7 @@ test('component: child metadata cards stay isolated per child and only update wh
         status: 'running',
         sessionFile: childA,
         resolvedModel: { provider: 'anthropic', model: 'opus' },
+        thinking: 'high',
         tokens: { input: 1, output: 1, total: 2, window: 100 },
         contextLimit: 200_000,
         lastActivityAt: 1_000
@@ -4567,26 +4567,13 @@ test('component: child metadata cards stay isolated per child and only update wh
   const childAId = 'subagent:parent-meta:tc-par:0'
   const childBId = 'subagent:parent-meta:tc-par:1'
   const metadataUpdates = (childId: string) =>
-    childUpdates(conn, childId).filter((update: any) =>
-      String(update.toolCallId ?? '').startsWith('subagent-metadata:')
-    )
-  const metaA = metadataUpdates(childAId)
-  const metaB = metadataUpdates(childBId)
-  assert.equal(metaA.length, 1)
-  assert.equal(metaB.length, 1)
-  assert.equal(metaA[0].sessionUpdate, 'tool_call')
-  assert.equal(metaA[0].toolCallId, `subagent-metadata:${childAId}`)
-  assert.equal(metaA[0].content[0].content.text, 'Model: anthropic/opus\nContext: 100 / 200000 tokens')
-  assert.equal(metaB[0].toolCallId, `subagent-metadata:${childBId}`)
-  assert.equal(metaB[0].content[0].content.text, 'Model: google/gemini\nContext: 200 / 1000000 tokens')
-  assert.equal(
-    childUpdates(conn, childAId).some((update: any) => update.toolCallId === `subagent-metadata:${childBId}`),
-    false
-  )
-  assert.equal(
-    childUpdates(conn, childBId).some((update: any) => update.toolCallId === `subagent-metadata:${childAId}`),
-    false
-  )
+    childUpdates(conn, childId)
+      .filter(update => update.sessionUpdate === 'config_option_update')
+      .map(update => update.configOptions.map((option: { options: { name: string }[] }) => option.options[0]!.name))
+  assert.deepEqual(metadataUpdates(childAId), [
+    ['Context: 100 / 200k tokens', 'Model: anthropic/opus · Thinking: high', 'Agent: worker-a']
+  ])
+  assert.deepEqual(metadataUpdates(childBId), [['Context: 200 / 1m tokens', 'Model: google/gemini', 'Agent: worker-b']])
 
   // Unchanged polls must not emit duplicate metadata updates.
   t.mock.timers.tick(1_000)
@@ -4607,6 +4594,7 @@ test('component: child metadata cards stay isolated per child and only update wh
           status: 'running',
           sessionFile: childA,
           resolvedModel: { provider: 'openai', model: 'gpt' },
+          thinking: 'low',
           tokens: { input: 2, output: 2, total: 4, window: 150 },
           contextLimit: 200_000,
           lastActivityAt: 2_000
@@ -4626,8 +4614,17 @@ test('component: child metadata cards stay isolated per child and only update wh
   t.mock.timers.tick(1_000)
   await flush()
   assert.equal(metadataUpdates(childAId).length, 2)
-  assert.equal(metadataUpdates(childAId)[1].sessionUpdate, 'tool_call_update')
-  assert.equal(metadataUpdates(childAId)[1].content[0].content.text, 'Model: openai/gpt\nContext: 150 / 200000 tokens')
+  assert.deepEqual(metadataUpdates(childAId)[1], [
+    'Context: 150 / 200k tokens',
+    'Model: openai/gpt · Thinking: low',
+    'Agent: worker-a'
+  ])
+  for (const id of [childAId, childBId]) {
+    assert.equal(
+      childUpdates(conn, id).some(update => String(update.toolCallId ?? '').startsWith('subagent-metadata:')),
+      false
+    )
+  }
   assert.equal(metadataUpdates(childBId).length, 1)
 
   t.mock.timers.tick(1_000)
@@ -4636,10 +4633,11 @@ test('component: child metadata cards stay isolated per child and only update wh
   assert.equal(metadataUpdates(childBId).length, 1)
 })
 
-test('component: replayed child sessions expose JSONL-derived metadata cards after registration', async t => {
+test('component: replayed child sessions show JSONL metadata only in the deferred footer', async t => {
   const fixture = makeFixture(t, 's-meta-load')
   withEnv(t, { PI_SKIP_VERSION_CHECK: '1' })
   const childFile = writeChildFile(fixture, 'meta-child.jsonl', [
+    { type: 'thinking_level_change', id: 'th1', thinkingLevel: 'high' },
     {
       type: 'message',
       id: 'u1',
@@ -4700,32 +4698,11 @@ test('component: replayed child sessions expose JSONL-derived metadata cards aft
     ({ sessionId, update }) =>
       sessionId === 's-meta-load' && update.sessionUpdate === 'subagent_update' && update.sessionId === childId
   )
-  const metadataAt = updates.findIndex(
-    ({ sessionId, update }) =>
-      sessionId === childId &&
-      update.toolCallId === `subagent-metadata:${childId}` &&
-      update.sessionUpdate === 'tool_call'
-  )
+
   const transcriptAt = updates.findIndex(
     ({ sessionId, update }) => sessionId === childId && update.sessionUpdate === 'session_message'
   )
-  assert.ok(announceAt >= 0 && metadataAt > announceAt && transcriptAt > metadataAt)
-  const metadataCard = updates[metadataAt]!.update
-  assert.equal(metadataCard.title, 'Model and context · anthropic/claude-sonnet · 1250 tokens')
-  assert.equal(
-    metadataCard.content[0].content.text,
-    'Model: anthropic/claude-sonnet\nContext: 1250 tokens (window unknown)'
-  )
-  assert.equal(
-    updates.some(
-      ({ sessionId, update }) =>
-        sessionId === childId &&
-        update.toolCallId === `subagent-metadata:${childId}` &&
-        update.sessionUpdate === 'tool_call_update'
-    ),
-    false
-  )
-
+  assert.ok(announceAt >= 0 && transcriptAt > announceAt)
   assert.equal(
     updates.some(({ sessionId, update }) => sessionId === childId && update.sessionUpdate === 'config_option_update'),
     false
@@ -4736,14 +4713,14 @@ test('component: replayed child sessions expose JSONL-derived metadata cards aft
   const metadataAfterResume = conn.updates.filter(
     ({ sessionId, update }) => sessionId === childId && (update as any).toolCallId === `subagent-metadata:${childId}`
   )
-  assert.equal(metadataAfterResume.length, 1)
+  assert.equal(metadataAfterResume.length, 0)
   const footerAfterResume = conn.updates.filter(
     ({ sessionId, update }) => sessionId === childId && update.sessionUpdate === 'config_option_update'
   )
   assert.equal(footerAfterResume.length, 1)
   assert.deepEqual(
     (footerAfterResume[0]!.update as any).configOptions.map((option: any) => option.options[0].name),
-    ['Context: 1.3k tokens', 'Model: anthropic/claude-sonnet']
+    ['Context: 1.3k tokens', 'Model: anthropic/claude-sonnet · Thinking: high', 'Agent: scout']
   )
 })
 
@@ -4839,7 +4816,7 @@ test('component: child footer config options stay formatted, deduped by display 
   assert.equal(footerUpdates(childBId).length, 1)
   const optionsA = (footerUpdates(childAId)[0]!.configOptions ?? []) as any[]
   const optionsB = (footerUpdates(childBId)[0]!.configOptions ?? []) as any[]
-  assert.equal(optionsA.length, 2)
+  assert.equal(optionsA.length, 3)
   assert.equal(optionsA[0].type, 'select')
   assert.equal(optionsA[0].id, SUBAGENT_FOOTER_CONTEXT_CONFIG_ID)
   assert.equal(optionsA[0].name, 'Context')
@@ -4854,7 +4831,7 @@ test('component: child footer config options stay formatted, deduped by display 
   assert.equal(optionsA[1].options[0].name, 'Model: anthropic/opus')
   assert.deepEqual(
     optionsB.map((option: any) => option.options[0].name),
-    ['Context: 200 / 1m tokens', 'Model: google/gemini']
+    ['Context: 200 / 1m tokens', 'Model: google/gemini', 'Agent: worker-b']
   )
   assert.equal(optionsA[0].options[0].value, optionsB[0].options[0].value)
   assert.equal(optionsA[1].options[0].value, optionsB[1].options[0].value)
@@ -4882,7 +4859,7 @@ test('component: child footer config options stay formatted, deduped by display 
     childUpdates(conn, childAId).some(
       update => update.sessionUpdate === 'tool_call' && update.toolCallId === `subagent-metadata:${childAId}`
     ),
-    true
+    false
   )
   assert.ok(registerAt(childAId) >= 0 && exactFooterA() > registerAt(childAId))
 
@@ -4923,7 +4900,7 @@ test('component: child footer config options stay formatted, deduped by display 
       })
     )
 
-  // A change hidden by display rounding updates the card but not the footer.
+  // A change hidden by display rounding causes no visible update.
   writeStatus(1_240, 2_000)
   t.mock.timers.tick(1_000)
   await flush()
@@ -4932,7 +4909,7 @@ test('component: child footer config options stay formatted, deduped by display 
     childUpdates(conn, childAId).filter(
       update => update.sessionUpdate === 'tool_call_update' && update.toolCallId === `subagent-metadata:${childAId}`
     ).length,
-    1
+    0
   )
 
   // A visible display change sends the complete array again for that child only.
@@ -4942,14 +4919,14 @@ test('component: child footer config options stay formatted, deduped by display 
   assert.equal(footerUpdates(childAId).length, 2)
   assert.equal(footerUpdates(childBId).length, 1)
   const latestA = (footerUpdates(childAId)[1]!.configOptions ?? []) as any[]
-  assert.equal(latestA.length, 2)
+  assert.equal(latestA.length, 3)
   assert.deepEqual(
     latestA.map((option: any) => option.options[0].name),
-    ['Context: 1.3k / 200k tokens', 'Model: anthropic/opus']
+    ['Context: 1.3k / 200k tokens', 'Model: anthropic/opus', 'Agent: worker-a']
   )
 })
 
-test('component: child footer waits for trusted metadata before sending unknown placeholders', async t => {
+test('component: child footer shows only the named agent until model or usage metadata arrives', async t => {
   const fixture = makeFixture(t, 'parent-footer-wait')
   const runDir = makeAsyncFixture(t, 'wait-run', {
     sessionId: 'parent-footer-wait',
@@ -4996,9 +4973,13 @@ test('component: child footer waits for trusted metadata before sending unknown 
     childUpdates(conn, childId).some(
       update => update.sessionUpdate === 'tool_call' && update.toolCallId === `subagent-metadata:${childId}`
     ),
-    true
+    false
   )
-  assert.equal(footers().length, 0)
+  assert.equal(footers().length, 1)
+  assert.deepEqual(
+    footers()[0]!.configOptions.map((option: { options: { name: string }[] }) => option.options[0]!.name),
+    ['Agent: worker']
+  )
 
   writeFileSync(
     join(runDir, 'status.json'),
@@ -5019,10 +5000,10 @@ test('component: child footer waits for trusted metadata before sending unknown 
   )
   t.mock.timers.tick(1_000)
   await flush()
-  assert.equal(footers().length, 1)
+  assert.equal(footers().length, 2)
   assert.deepEqual(
-    ((footers()[0]!.configOptions ?? []) as any[]).map((option: any) => option.options[0].name),
-    ['Context: 900 tokens', 'Model: unknown']
+    ((footers()[1]!.configOptions ?? []) as any[]).map((option: any) => option.options[0].name),
+    ['Context: 900 tokens', 'Model: unknown', 'Agent: worker']
   )
 })
 
@@ -5207,8 +5188,12 @@ test('component: online connectPiAcpAgent defers child footers until after the l
   const runningFooters = footerFrames(runningId)
   assert.equal(doneFooters.length, 1)
   assert.equal(runningFooters.length, 1)
-  assert.deepEqual(names(doneFooters[0]!), ['Context: 1.2k / 200k tokens', 'Model: anthropic/claude-sonnet'])
-  assert.deepEqual(names(runningFooters[0]!), ['Context: 3.2k / 1m tokens', 'Model: openai/gpt-5'])
+  assert.deepEqual(names(doneFooters[0]!), [
+    'Context: 1.2k / 200k tokens',
+    'Model: anthropic/claude-sonnet',
+    'Agent: scout'
+  ])
+  assert.deepEqual(names(runningFooters[0]!), ['Context: 3.2k / 1m tokens', 'Model: openai/gpt-5', 'Agent: worker'])
   assert.ok(registerAt(doneId) >= 0 && registerAt(doneId) < doneFooters[0]!.index)
   assert.ok(registerAt(runningId) >= 0 && registerAt(runningId) < runningFooters[0]!.index)
   assert.ok(doneFooters[0]!.index > loadResponseAt && runningFooters[0]!.index > loadResponseAt)
@@ -5338,7 +5323,7 @@ test('component: live child edit becomes a native diff while write keeps its con
   assert.deepEqual((editUpdates[0] as any).content, [
     {
       type: 'diff',
-      path: `${fixture.workCwd}/src/a.ts`,
+      path: join(fixture.workCwd, 'src/a.ts'),
       oldText: 'one\ntwo\nthree\n',
       newText: 'one\nTWO\nthree\n'
     }
@@ -5448,7 +5433,7 @@ test('component: replaying a loaded child session reproduces the same edit diff 
   assert.deepEqual((editUpdates()[0]!.update as any).content, [
     {
       type: 'diff',
-      path: `${fixture.workCwd}/src/a.ts`,
+      path: join(fixture.workCwd, 'src/a.ts'),
       oldText: 'a\n',
       newText: 'b\n'
     }
@@ -5542,7 +5527,7 @@ function writeEvidenceChildEntries(options: {
   secondContent: string
 }): unknown[] {
   const path = 'src/out.ts'
-  const resolvedPath = `${options.cwd}/${path}`
+  const resolvedPath = join(options.cwd, path)
   const patch = `--- ${resolvedPath}\n+++ ${resolvedPath}\n@@ -1,1 +1,1 @@\n-${options.firstContent.replace(/\n$/, '')}\n+${options.secondContent.replace(/\n$/, '')}\n`
   return [
     {
@@ -5716,7 +5701,7 @@ test('component: live child write evidence renders create and update diffs with 
   assert.deepEqual(byToolCall('write-create').content, [
     {
       type: 'diff',
-      path: `${fixture.workCwd}/src/out.ts`,
+      path: join(fixture.workCwd, 'src/out.ts'),
       oldText: null,
       newText: 'export const a = 1\n'
     }
@@ -5724,7 +5709,7 @@ test('component: live child write evidence renders create and update diffs with 
   assert.deepEqual(byToolCall('write-update').content, [
     {
       type: 'diff',
-      path: `${fixture.workCwd}/src/out.ts`,
+      path: join(fixture.workCwd, 'src/out.ts'),
       oldText: 'export const a = 1\n',
       newText: 'export const a = 2\n'
     }
@@ -5823,7 +5808,7 @@ test('component: loading a child session replays write evidence diffs once witho
   assert.deepEqual(createUpdate.content, [
     {
       type: 'diff',
-      path: `${fixture.workCwd}/src/out.ts`,
+      path: join(fixture.workCwd, 'src/out.ts'),
       oldText: null,
       newText: 'export const a = 1\n'
     }
@@ -5831,7 +5816,7 @@ test('component: loading a child session replays write evidence diffs once witho
   assert.deepEqual(updateUpdate.content, [
     {
       type: 'diff',
-      path: `${fixture.workCwd}/src/out.ts`,
+      path: join(fixture.workCwd, 'src/out.ts'),
       oldText: 'export const a = 1\n',
       newText: 'export const a = 2\n'
     }

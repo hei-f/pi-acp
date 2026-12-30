@@ -127,7 +127,7 @@ test('PiAcpAgent: loadSession takes replayed tool arguments from the assistant t
     assert.deepEqual(bash.rawInput, { command: 'ls -la' })
     assert.equal(bash.status, 'failed')
     const read = calls.find(u => u.toolCallId === 'call_read')
-    assert.equal(read.title, 'read /tmp/project/README.md')
+    assert.equal(read.title, 'read README.md')
     assert.deepEqual(read.rawInput, { path: 'README.md' })
     assert.deepEqual(read.locations, [{ path: resolve('/tmp/project', 'README.md') }])
     assert.equal(read.status, 'completed')
@@ -166,7 +166,7 @@ test('PiAcpAgent: loadSession labels only SKILL.md reads with their parent direc
     await agent.loadSession({ sessionId: 's1', cwd: '/tmp/project', mcpServers: [] })
     return conn.updates.flatMap(({ update }) => (update.sessionUpdate === 'tool_call' ? [update.title] : [])).sort()
   }
-  assert.deepEqual(await load(), ['read /tmp/project/custom.md', 'read skill dir · /tmp/project/dir/SKILL.md'])
+  assert.deepEqual(await load(), ['read custom.md', 'read skill dir · dir/SKILL.md'])
 })
 
 test('PiAcpAgent: loadSession replays custom messages an extension displayed, in order', async t => {
@@ -508,7 +508,7 @@ test('PiAcpAgent: loadSession replays orphan tool calls as failed cards without 
 
   const orphanRead = calls.filter(u => u.toolCallId === 'orphan-read')
   assert.equal(orphanRead.length, 1)
-  assert.equal(orphanRead[0].title, 'read /tmp/project/README.md')
+  assert.equal(orphanRead[0].title, 'read README.md')
   assert.equal(orphanRead[0].kind, 'read')
   assert.equal(orphanRead[0].status, 'failed')
   assert.deepEqual(orphanRead[0].locations, [{ path: resolve('/tmp/project', 'README.md') }])

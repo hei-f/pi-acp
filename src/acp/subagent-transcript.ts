@@ -22,7 +22,12 @@ import {
   presentWritePreview,
   type CapturedWritePreview
 } from './subagent-tool-presentation.js'
-import { metadataFromAssistantMessage, mergeSubagentMetadata, type SubagentMetadataState } from './subagent-metadata.js'
+import {
+  metadataFromAssistantMessage,
+  thinkingLevel,
+  mergeSubagentMetadata,
+  type SubagentMetadataState
+} from './subagent-metadata.js'
 import {
   MAX_WRITE_EVIDENCE_BYTES,
   MAX_WRITE_EVIDENCE_PENDING,
@@ -238,6 +243,7 @@ function standardWriteSuccess(record: Record<string, unknown>, path: string): bo
 /** Translates the messages of one child pi session into ACP updates for that child's session. */
 export class ChildTranscript {
   private readonly participants: MessageParticipants | undefined
+  private readonly projectCwd: string | undefined
   private readonly toolCalls = new Set<string>()
   private readonly toolInputs = new Map<string, StoredToolInput>()
   private readonly toolNames = new Map<string, 'read' | 'write' | 'edit'>()
@@ -254,8 +260,9 @@ export class ChildTranscript {
   private pendingWriteEvidenceBytes = 0
   private messageCount = 0
 
-  constructor(participants?: MessageParticipants) {
+  constructor(participants?: MessageParticipants, projectCwd?: string) {
     this.participants = participants
+    this.projectCwd = projectCwd
   }
 
   translate(
@@ -475,7 +482,7 @@ export class ChildTranscript {
     return {
       sessionUpdate: 'tool_call',
       toolCallId,
-      title: toToolCallTitle(toolName, locations),
+      title: toToolCallTitle(toolName, locations, this.projectCwd ?? cwd),
       kind: toToolKind(toolName),
       status: 'in_progress',
       locations,
@@ -600,9 +607,10 @@ export class ChildTranscript {
 export function fallbackTranscript(
   child: { task?: string; messages?: unknown[]; finalOutput?: string; error?: string },
   cwd: string,
-  participants?: MessageParticipants
+  participants?: MessageParticipants,
+  projectCwd?: string
 ): ChildTranscriptUpdate[] {
-  const transcript = new ChildTranscript(participants)
+  const transcript = new ChildTranscript(participants, projectCwd)
   const updates = (child.messages ?? []).flatMap(message => transcript.translate(message, cwd))
   if (updates.length > 0) return updates
 
@@ -806,6 +814,7 @@ export class ChildSessionTailer {
     path: string,
     opts: {
       cwd: string
+      projectCwd?: string
       participants?: MessageParticipants
       maxLineBytes?: number
       trust?: ChildSessionTrust
@@ -817,7 +826,7 @@ export class ChildSessionTailer {
     this.fallbackCwd = opts.cwd
     this.maxLineBytes = opts.maxLineBytes ?? MAX_LINE_BYTES
     this.strictIntegrity = opts.strictIntegrity === true
-    this.transcript = new ChildTranscript(opts.participants)
+    this.transcript = new ChildTranscript(opts.participants, opts.projectCwd)
     this.trust = opts.trust
     this.onHiddenUserMessage = opts.onHiddenUserMessage
   }
@@ -1088,6 +1097,11 @@ export class ChildSessionTailer {
         parentId: typeof entry.parentId === 'string' ? entry.parentId : entry.parentId === null ? null : undefined
       }
       this.transcript.noteEntryBranch(branch.entryId, branch.parentId)
+      if (entry.type === 'thinking_level_change') {
+        const thinking = !isHiddenRecord(entry) && thinkingLevel(entry.thinkingLevel)
+        if (thinking) this.metadata = mergeSubagentMetadata(this.metadata, { source: 'jsonl', thinking }).state
+        return
+      }
       if (entry.type === 'session_info') {
         this.title = safeSingleLineLabel(entry.name) ?? this.title
         return

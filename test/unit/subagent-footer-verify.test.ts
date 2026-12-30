@@ -100,3 +100,21 @@ test('verify footer: complete [Context, Model] array with fixed IDs and unknown 
     assert.equal(modelOption.options[0].name, model)
   }
 })
+
+test('verify footer: anonymous agents omit the type and named agents show the type alongside thinking', () => {
+  const metadata = { model: 'acme/model', thinking: 'off' }
+  for (const agent of [undefined, 'unknown', 'subagent', '[redacted]']) {
+    assert.deepEqual(
+      subagentFooterConfigOptions(metadata, agent)?.map(option => option.id),
+      [SUBAGENT_FOOTER_CONTEXT_CONFIG_ID, SUBAGENT_FOOTER_MODEL_CONFIG_ID]
+    )
+  }
+  assert.deepEqual(
+    subagentFooterConfigOptions(metadata, 'scout')?.map(option => (option.type === 'select' ? option.options : null)),
+    [
+      [{ value: 'context', name: 'Context: unknown' }],
+      [{ value: 'model', name: 'Model: acme/model · Thinking: off' }],
+      [{ value: 'agent', name: 'Agent: scout' }]
+    ]
+  )
+})

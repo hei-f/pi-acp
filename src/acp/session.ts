@@ -1275,7 +1275,7 @@ export class PiAcpSession {
 
             const locations =
               ame.type === 'toolcall_end' ? toToolCallLocations(toolName, rawInput, this.cwd) : undefined
-            const title = toolName === 'read' && locations ? toToolCallTitle(toolName, locations) : undefined
+            const title = toolName === 'read' && locations ? toToolCallTitle(toolName, locations, this.cwd) : undefined
             const existingStatus = this.currentToolCalls.get(toolCallId)
             // Keep the status already reported for this call.
             const status = existingStatus ?? 'pending'
@@ -1380,7 +1380,7 @@ export class PiAcpSession {
           this.emit({
             sessionUpdate: 'tool_call',
             toolCallId,
-            title: toToolCallTitle(toolName, locations),
+            title: toToolCallTitle(toolName, locations, this.cwd),
             kind: toToolKind(toolName),
             status: 'in_progress',
             locations,
@@ -1391,7 +1391,7 @@ export class PiAcpSession {
           this.emit({
             sessionUpdate: 'tool_call_update',
             toolCallId,
-            ...(toolName === 'read' && locations ? { title: toToolCallTitle(toolName, locations) } : {}),
+            ...(toolName === 'read' && locations ? { title: toToolCallTitle(toolName, locations, this.cwd) } : {}),
             status: 'in_progress',
             locations,
             rawInput: args

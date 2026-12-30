@@ -348,23 +348,7 @@ export class PiAcpAgent {
     }
   }
 
-  async newSession(params: NewSessionRequest) {
-    if (!isAbsolute(params.cwd)) {
-      throw RequestError.invalidParams(`cwd must be an absolute path: ${params.cwd}`)
-    }
-
-    this.lastSessionCwd = params.cwd
-
-    const enableSkillCommands = getEnableSkillCommands(params.cwd)
-    const quietStartup = getQuietStartup(params.cwd)
-    const checkForUpdates = isUpdateCheckEnabled()
-    // Skip `pi --version` when nothing will show it. The probes run while pi starts up.
-    const piVersionPromise =
-      !quietStartup || checkForUpdates ? getInstalledPiVersion(params.cwd) : Promise.resolve(null)
-    const updateNoticePromise = piVersionPromise.then(version =>
-      checkForUpdates && version ? buildUpdateNotice(version) : null
-    )
-
+  private async createConfiguredSession(params: NewSessionRequest) {
     // Pi doesn't support mcpServers, but we accept and store.
     const session = await this.sessions.create({
       cwd: params.cwd,
@@ -444,8 +428,34 @@ export class PiAcpAgent {
       this.cleanupFailedNewSession(session.sessionId, state)
       throw maybeAuthRequiredError(err) ?? RequestError.internalError({}, String((err as Error)?.message ?? err))
     }
+    return { session, configuration, piCommands: await piCommandsPromise }
+  }
+
+  async newSession(params: NewSessionRequest) {
+    if (!isAbsolute(params.cwd)) {
+      throw RequestError.invalidParams(`cwd must be an absolute path: ${params.cwd}`)
+    }
+
+    this.lastSessionCwd = params.cwd
+
+    const enableSkillCommands = getEnableSkillCommands(params.cwd)
+    const quietStartup = getQuietStartup(params.cwd)
+    const checkForUpdates = isUpdateCheckEnabled()
+    // Skip `pi --version` when nothing will show it. The probes run while pi starts up.
+    const piVersionPromise =
+      !quietStartup || checkForUpdates ? getInstalledPiVersion(params.cwd) : Promise.resolve(null)
+    let startupFailed = false
+    const updateNoticePromise = piVersionPromise.then(version =>
+      !startupFailed && checkForUpdates && version ? buildUpdateNotice(version) : null
+    )
+
+    const { session, configuration, piCommands } = await this.createConfiguredSession(params).catch(async err => {
+      startupFailed = true
+      // The version probe holds the project directory open on Windows until it exits.
+      await piVersionPromise
+      throw err
+    })
     const { configOptions, models, modes } = configuration
-    const piCommands = await piCommandsPromise
 
     const piVersion = await piVersionPromise
     const updateNotice = await updateNoticePromise
@@ -1250,7 +1260,9 @@ export class PiAcpAgent {
               update: {
                 sessionUpdate: 'tool_call',
                 toolCallId: call.id,
-                title: isBash ? (bashCommand(call.arguments) ?? call.name) : toToolCallTitle(call.name, locations),
+                title: isBash
+                  ? (bashCommand(call.arguments) ?? call.name)
+                  : toToolCallTitle(call.name, locations, params.cwd),
                 kind: toToolKind(call.name),
                 status: 'failed',
                 locations,
@@ -1321,7 +1333,7 @@ export class PiAcpAgent {
             update: {
               sessionUpdate: 'tool_call',
               toolCallId,
-              title: toToolCallTitle(toolName, locations),
+              title: toToolCallTitle(toolName, locations, params.cwd),
               kind: toToolKind(toolName),
               status: isError ? 'failed' : 'completed',
               locations,

@@ -1,3 +1,4 @@
+import { directoryLink, linkedFile, linkStatusFile } from '../helpers/links.js'
 import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import {
@@ -6,7 +7,6 @@ import {
   mkdirSync,
   mkdtempSync,
   rmSync,
-  symlinkSync,
   truncateSync,
   unlinkSync,
   writeFileSync
@@ -118,6 +118,13 @@ function childUpdates(published: Published[], childId: string): any[] {
   return published.filter(([sessionId]) => sessionId === childId).map(([, update]) => update)
 }
 
+function assertOnlyDeferredFooters(updates: Published[], childIds: string[]): void {
+  assert.deepEqual(
+    updates.map(([sessionId, update]) => [sessionId, update.sessionUpdate]),
+    childIds.map(id => [id, 'config_option_update'])
+  )
+}
+
 function allChildIds(published: Published[]): string[] {
   return [
     ...new Set(
@@ -140,6 +147,14 @@ function summaryUpdates(published: Published[]): any[] {
 
 function writeStatus(dir: string, status: Record<string, unknown>): void {
   writeFileSync(join(dir, 'status.json'), JSON.stringify(status))
+}
+
+function outsideTempRoot(t: TestContext): string {
+  const parent =
+    process.platform === 'win32' ? join(tmpdir(), '..') : process.platform === 'darwin' ? '/private/tmp' : '/tmp'
+  const root = mkdtempSync(join(parent, 'pi-acp-outside-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  return root
 }
 
 function makeAsyncDir(t: TestContext, runId: string, base?: string): string {
@@ -421,7 +436,7 @@ test('subagents: readAsyncSubagentStatus parses valid status and rejects unsafe 
   const escaped = makeAsyncDir(t, 'run-escape')
   const outsideStatus = join(tempRoot(t, 'pi-acp-status-out-'), 'status.json')
   writeFileSync(outsideStatus, JSON.stringify({ state: 'running', steps: [] }))
-  symlinkSync(outsideStatus, join(escaped, 'status.json'))
+  linkStatusFile(t, outsideStatus, escaped)
   assert.equal(readAsyncSubagentStatus(escaped), null)
 
   for (const state of ['queued', 'pending']) {
@@ -518,7 +533,7 @@ test('subagents: SubagentTracker announces parent first, tails child transcript 
   assert.ok(announceAt >= 0 && childEntryAt > announceAt && parentEntryAt > childEntryAt)
   assert.deepEqual(
     childUpdates(published, childId).map(update => update.sessionUpdate),
-    ['tool_call', 'session_message', 'agent_message_chunk', 'tool_call', 'tool_call_update']
+    ['config_option_update', 'session_message', 'agent_message_chunk', 'tool_call', 'tool_call_update']
   )
   const childMessages = finalSessionMessages(published, childId)
   const parentMessages = finalSessionMessages(published, 'parent-1').filter(
@@ -992,11 +1007,7 @@ test('subagents: SubagentTracker fallback transcripts respect cwd precedence and
   })
   const partialId = 'subagent:parent-1:tc-partial:0'
   assert.equal(
-    childUpdates(published, partialId).some(
-      update =>
-        update.sessionUpdate === 'tool_call' &&
-        !String((update as any).toolCallId ?? '').startsWith('subagent-metadata:')
-    ),
+    childUpdates(published, partialId).some(update => update.sessionUpdate === 'tool_call'),
     false
   )
   assert.deepEqual(
@@ -1015,18 +1026,8 @@ test('subagents: SubagentTracker fallback transcripts respect cwd precedence and
     false
   )
   const updates = childUpdates(published, partialId)
-  const bashCall = updates.find(
-    update =>
-      update.sessionUpdate === 'tool_call' && !String((update as any).toolCallId ?? '').startsWith('subagent-metadata:')
-  )
-  assert.equal(
-    updates.filter(
-      update =>
-        update.sessionUpdate === 'tool_call' &&
-        !String((update as any).toolCallId ?? '').startsWith('subagent-metadata:')
-    ).length,
-    1
-  )
+  const bashCall = updates.find(update => update.sessionUpdate === 'tool_call')
+  assert.equal(updates.filter(update => update.sessionUpdate === 'tool_call').length, 1)
   assert.deepEqual(bashCall?._meta, {
     terminal_info: { terminal_id: 'tool-bash', cwd: '/child' }
   })
@@ -1786,7 +1787,7 @@ test('subagents: SubagentTracker rejects outside temp roots, symlinked status fi
     state: 'running',
     steps: []
   })
-  symlinkSync(outsideStatus, join(inside, 'status.json'))
+  linkStatusFile(t, outsideStatus, inside)
   tracker.onToolStart('tc-link', 'subagent', { agent: 'worker', task: 'T', async: true })
   tracker.onToolEnd(
     'tc-link',
@@ -1796,8 +1797,7 @@ test('subagents: SubagentTracker rejects outside temp roots, symlinked status fi
   assert.deepEqual(childAnnouncements(published, 'subagent:parent-1:tc-link:0').at(-1)?.state, { state: 'unknown' })
 
   // PI_SUBAGENTS_TEMP_ROOT 配置的根目录可用于 async 状态读取。
-  const altBase = mkdtempSync(join(process.platform === 'darwin' ? '/private/tmp' : '/tmp', 'pi-acp-alt-'))
-  t.after(() => rmSync(altBase, { recursive: true, force: true }))
+  const altBase = outsideTempRoot(t)
   const altDir = makeAsyncDir(t, 'run-alt', altBase)
   writeStatus(altDir, {
     runId: 'run-alt',
@@ -1883,9 +1883,9 @@ test('subagents: SubagentTracker replays history once and resumes background wor
   // 重放阶段不报告工作状态；resume 不再重复子会话内容。
   const updatesAtReplay = published.length
   tracker.resume()
-  assert.equal(published.length, updatesAtReplay)
+  assertOnlyDeferredFooters(published.slice(updatesAtReplay), [childId])
   tracker.resume()
-  assert.equal(published.length, updatesAtReplay)
+  assertOnlyDeferredFooters(published.slice(updatesAtReplay), [childId])
 
   // 重放异步运行：历史中已完成的孩子在 resume 后不重复状态；运行中的孩子报告 running 并继续轮询。
   const dir = makeAsyncDir(t, 'run-replay-async')
@@ -1956,7 +1956,7 @@ test('subagents: replayed running async status stays unconfirmed until a trusted
   rmSync(join(dir, 'status.json'))
   const beforeResume = published.length
   tracker.resume()
-  assert.equal(published.length, beforeResume)
+  assertOnlyDeferredFooters(published.slice(beforeResume), [childId])
   assert.deepEqual(states(), [])
   t.mock.timers.tick(1_000)
   assert.deepEqual(states(), [])
@@ -2654,8 +2654,7 @@ test('subagents: async status read errors and untrusted roots map to unknown', t
     {
       name: 'outside temp root',
       setup: t => {
-        const base = mkdtempSync(join(process.platform === 'darwin' ? '/private/tmp' : '/tmp', 'pi-acp-outside-'))
-        t.after(() => rmSync(base, { recursive: true, force: true }))
+        const base = outsideTempRoot(t)
         const dir = makeAsyncDir(t, 'run-outside', base)
         writeStatus(dir, {
           runId: 'run-outside',
@@ -4955,7 +4954,10 @@ test('subagents: overlapping historical replay calls share one summary card', t 
   assert.match(cards.at(-1)!.title, /2 completed/)
   const beforeResume = published.length
   tracker.resume()
-  assert.equal(published.length, beforeResume)
+  assertOnlyDeferredFooters(published.slice(beforeResume), [
+    'subagent:parent-1:tc-hist-a:0',
+    'subagent:parent-1:tc-hist-b:0'
+  ])
 })
 
 test('subagents: dispose settles pending final tails and clears the timer', t => {
@@ -5420,8 +5422,7 @@ test('subagents: pending session root keeps symlinked and wrong-owner child file
       }
     )
   )
-  const link = join(childDir, 'link.jsonl')
-  symlinkSync(outsideFile, link)
+  const link = linkedFile(outsideFile, join(childDir, 'link.jsonl'))
   writeStatus(dir, {
     ...baseStatus,
     steps: [{ agent: 'worker', workflowKey: 'task-1', label: 'task-1', sessionFile: link, status: 'running' }]
@@ -5522,7 +5523,7 @@ test('subagents: cached parent identity keeps replaced session root untrusted', 
           }
         )
       )
-      symlinkSync(outsideRoot, fixture.sessionRoot)
+      directoryLink(outsideRoot, fixture.sessionRoot)
       sessionFile = join(fixture.sessionRoot, 'run-0', 'child.jsonl')
     } else {
       writeFileSync(fixture.sessionRoot, 'not a directory')
@@ -5616,7 +5617,7 @@ test('subagents: cached missing session root replaced by dangling symlink reject
   assert.deepEqual(childAnnouncements(published, childId).at(-1)?.state, { state: 'running' })
 
   // 身份缓存后，缺失目录位置被悬空符号链接占用；下一 tick 读取状态必须拒绝并收敛为 unknown。
-  symlinkSync(lateTarget, fixture.sessionRoot)
+  directoryLink(lateTarget, fixture.sessionRoot)
   writeStatus(dir, status)
   t.mock.timers.tick(pollIntervalMs)
   await drain()
@@ -5656,7 +5657,7 @@ test('subagents: preset session root symlink rejects status and redirected child
       }
     )
   )
-  symlinkSync(outsideRoot, fixture.sessionRoot)
+  directoryLink(outsideRoot, fixture.sessionRoot)
   const redirectedPath = join(fixture.sessionRoot, 'run-0', 'child.jsonl')
 
   // 前台：根链接重定向到的子文件不得被读取。
@@ -5723,7 +5724,7 @@ test('subagents: dangling session root symlink is rejected instead of delayed an
   const fixture = makeParent(t)
   rmSync(fixture.sessionRoot, { recursive: true, force: true })
   const targetRoot = join(fixture.root, 'late-session-root')
-  symlinkSync(targetRoot, fixture.sessionRoot)
+  directoryLink(targetRoot, fixture.sessionRoot)
 
   // 悬空根链接在 status 读取时立即拒绝，不进入缺失目录的延迟重试。
   const dir = makeAsyncDir(t, 'run-dangling-root')
@@ -8582,7 +8583,7 @@ test('subagents: SubagentTracker publishes live child edit diffs and keeps write
   assert.deepEqual(editUpdate?.content, [
     {
       type: 'diff',
-      path: `${fixture.workCwd}/src/a.ts`,
+      path: join(fixture.workCwd, 'src/a.ts'),
       oldText: 'one\ntwo\nthree\n',
       newText: 'one\nTWO\nthree\n'
     }
@@ -8678,7 +8679,7 @@ test('subagents: SubagentTracker replay publishes child edit diffs once from the
   assert.deepEqual(updates[0]?.content, [
     {
       type: 'diff',
-      path: `${fixture.workCwd}/src/a.ts`,
+      path: join(fixture.workCwd, 'src/a.ts'),
       oldText: 'a\n',
       newText: 'b\n'
     }

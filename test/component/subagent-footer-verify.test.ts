@@ -102,7 +102,7 @@ class ScriptedProc extends FakePiRpcProcess {
   }
 }
 
-function expectedOptions(contextLabel: string, modelLabel: string): unknown[] {
+function expectedOptions(contextLabel: string, modelLabel: string, agent: string): unknown[] {
   return [
     {
       type: 'select',
@@ -117,6 +117,13 @@ function expectedOptions(contextLabel: string, modelLabel: string): unknown[] {
       name: 'Model',
       currentValue: MODEL_VALUE_ID,
       options: [{ value: MODEL_VALUE_ID, name: modelLabel }]
+    },
+    {
+      type: 'select',
+      id: 'subagent_type',
+      name: 'Agent',
+      currentValue: 'agent',
+      options: [{ value: 'agent', name: `Agent: ${agent}` }]
     }
   ]
 }
@@ -228,11 +235,11 @@ test('verify footer: visible-only dedup updates full arrays per child and leaves
   assert.equal(footersFor(childBId).length, 1)
   assert.deepEqual(
     footersFor(childAId)[0]!.configOptions,
-    expectedOptions('Context: 1.2k / 200k tokens', 'Model: anthropic/opus')
+    expectedOptions('Context: 1.2k / 200k tokens', 'Model: anthropic/opus', 'worker-a')
   )
   assert.deepEqual(
     footersFor(childBId)[0]!.configOptions,
-    expectedOptions('Context: 200 / 1m tokens', 'Model: google/gemini')
+    expectedOptions('Context: 200 / 1m tokens', 'Model: google/gemini', 'worker-b')
   )
   assert.ok(registerAt(childAId) >= 0 && registerAt(childAId) < footerAt(childAId))
   assert.ok(registerAt(childBId) >= 0 && registerAt(childBId) < footerAt(childBId))
@@ -288,7 +295,7 @@ test('verify footer: visible-only dedup updates full arrays per child and leaves
       })
     )
 
-  // 内部数值变化但最终显示仍为 1.2k：只更新顶部卡，不重发底栏。
+  // 内部数值变化但最终显示仍为 1.2k：不重发底栏。
   writeStatus(1_200, 2_000)
   t.mock.timers.tick(1_000)
   await flush()
@@ -298,7 +305,7 @@ test('verify footer: visible-only dedup updates full arrays per child and leaves
     updatesFor(childAId).filter(
       update => update.sessionUpdate === 'tool_call_update' && update.toolCallId === `subagent-metadata:${childAId}`
     ).length,
-    1
+    0
   )
 
   // 显示值从 1.2k 变为 1.3k：仅该子会话发送新的完整数组。
@@ -309,7 +316,7 @@ test('verify footer: visible-only dedup updates full arrays per child and leaves
   assert.equal(footersFor(childBId).length, 1)
   assert.deepEqual(
     footersFor(childAId)[1]!.configOptions,
-    expectedOptions('Context: 1.3k / 200k tokens', 'Model: anthropic/opus')
+    expectedOptions('Context: 1.3k / 200k tokens', 'Model: anthropic/opus', 'worker-a')
   )
   assert.equal(
     updatesFor(parentSessionId).some(update => update.sessionUpdate === 'config_option_update'),
@@ -518,11 +525,11 @@ test('verify footer: wire load response precedes latest full arrays for complete
   assert.ok(registerAt(runningId) < runningFooters[0]!.index)
   assert.deepEqual(
     doneFooters[0]!.frame.params.update.configOptions,
-    expectedOptions('Context: 1.2k / 200k tokens', 'Model: anthropic/claude-sonnet')
+    expectedOptions('Context: 1.2k / 200k tokens', 'Model: anthropic/claude-sonnet', 'scout')
   )
   assert.deepEqual(
     runningFooters[0]!.frame.params.update.configOptions,
-    expectedOptions('Context: 3.2k / 1m tokens', 'Model: openai/gpt-5')
+    expectedOptions('Context: 3.2k / 1m tokens', 'Model: openai/gpt-5', 'worker')
   )
   assert.equal(
     frames.some(

@@ -37,9 +37,6 @@ import {
   metadataSnapshotFromState,
   mergeSubagentMetadata,
   subagentFooterConfigOptions,
-  subagentMetadataCardCreate,
-  subagentMetadataCardText,
-  subagentMetadataCardUpdate,
   type SubagentMetadataSnapshot,
   type SubagentMetadataSource,
   type SubagentMetadataState
@@ -546,8 +543,6 @@ type Child = {
   durationMs?: number
   fallbackSent: boolean
   metadata: SubagentMetadataState
-  metadataCardCreated: boolean
-  metadataCardText?: string
   delegations: Delegation[]
   seenDelegationIds: Set<string>
   /** Retained ordinary async registry fields. */
@@ -1449,7 +1444,6 @@ export class SubagentTracker {
         launchTask: taskHidden ? undefined : this.launchTaskForSnapshot(run, snapshot, positionalTaskLaunch),
         fallbackSent: false,
         metadata: {},
-        metadataCardCreated: false,
         delegations: [],
         seenDelegationIds: new Set(),
         reusableOrdinaryAsync: false,
@@ -1522,6 +1516,7 @@ export class SubagentTracker {
         if (validated !== child.tailer?.path) {
           child.tailer = new ChildSessionTailer(validated, {
             cwd: child.info.cwd ?? this.parentCwd,
+            projectCwd: this.parentCwd,
             participants: this.participants(child),
             trust,
             strictIntegrity: true,
@@ -1886,26 +1881,13 @@ export class SubagentTracker {
     }
     if (updates.length > 0) child.roundVisible = true
     this.announce(child, status)
-    this.publishMetadataCard(child)
+    this.publishFooter(child)
     this.publishTranscriptUpdates(child, updates)
   }
 
-  private publishMetadataCard(child: Child): void {
-    if (!child.announced) return
-    const text = subagentMetadataCardText(child.metadata)
-    if (!child.metadataCardCreated) {
-      child.metadataCardCreated = true
-      child.metadataCardText = text
-      this.publish(child.sessionId, subagentMetadataCardCreate(child.sessionId, child.metadata))
-    } else if (text !== child.metadataCardText) {
-      child.metadataCardText = text
-      this.publish(child.sessionId, subagentMetadataCardUpdate(child.sessionId, child.metadata))
-    }
-    this.publishFooter(child)
-  }
-
   private publishFooter(child: Child): void {
-    const options = subagentFooterConfigOptions(child.metadata)
+    if (!child.announced) return
+    const options = subagentFooterConfigOptions(child.metadata, child.info.agent)
     if (!options) return
     this.footerOptions.set(child.sessionId, options)
     this.publishFooterOptions(child.sessionId, options)
@@ -2085,7 +2067,7 @@ export class SubagentTracker {
     const info = { ...child.info, taskHidden: child.taskHidden || child.info.taskHidden }
     if (info.taskHidden) delete info.task
     if (info.task === undefined && !info.taskHidden && child.launchTask !== undefined) info.task = child.launchTask
-    this.publishTranscriptUpdates(child, fallbackTranscript(info, cwd, this.participants(child)))
+    this.publishTranscriptUpdates(child, fallbackTranscript(info, cwd, this.participants(child), this.parentCwd))
   }
 
   /** Sends the parent what changed about the child; the first update announces it. */
