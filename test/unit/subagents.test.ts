@@ -6500,7 +6500,25 @@ function resumeDetails(runId: string, asyncDir: string) {
   return { mode: 'single', runId, asyncId: runId, asyncDir, results: [] }
 }
 
-test('subagents: trusted ordinary async resume reuses the first child entry and appends round records once', t => {
+function assertRoundWindows(published: Published[], rounds: [string, string][]) {
+  const ids = rounds.map(([call]) => `subagent:parent-1:${call}:0`)
+  assert.deepEqual(allChildIds(published), ids)
+  const links = finalSessionMessages(published, 'parent-1')
+  for (const [i, id] of ids.entries()) {
+    assert.deepEqual(
+      finalSessionMessages(published, id).map(message => message.text),
+      [rounds[i]![1]]
+    )
+    assert.equal(links.filter(message => message.recipientSessionId === id).length, 1)
+  }
+  return ids.map(id =>
+    childUpdates(published, id)
+      .filter(update => update.sessionUpdate === 'agent_message_chunk')
+      .map(update => update.content?.text)
+  )
+}
+
+test('subagents: trusted ordinary async resume opens a linked window containing only this round', t => {
   t.mock.timers.enable({ apis: ['setInterval'] })
   const fixture = makeParent(t)
   const childFile = writeChild(fixture, 'shared.jsonl', [
@@ -6592,44 +6610,36 @@ test('subagents: trusted ordinary async resume reuses the first child entry and 
   tracker.onToolStart('tc-resume', 'subagent_resume', { id: 'old-run', message: 'Continue task' })
   tracker.onToolEnd('tc-resume', { details: resumeDetails('new-run', newDir) }, false)
 
-  assert.deepEqual(allChildIds(published), [childId])
+  const resumeId = 'subagent:parent-1:tc-resume:0'
   assert.deepEqual(
-    finalSessionMessages(published, childId).map(message => message.text),
-    ['Initial task', 'Continue task']
+    assertRoundWindows(published, [
+      ['tc-old', 'Initial task'],
+      ['tc-resume', 'Continue task']
+    ]),
+    [['Launch reply'], ['Resumed reply']]
   )
   const resumeParentMessages = finalSessionMessages(published, 'parent-1').filter(
-    message => message.recipientSessionId === childId
+    message => message.recipientSessionId === resumeId
   )
   assert.equal(resumeParentMessages.length, 1)
-  assert.equal(resumeParentMessages[0]!.messageId, initialParentMessage[0]!.messageId)
-  const childUpdatesAfterResume = childUpdates(published, childId)
-  assert.equal(
-    childUpdatesAfterResume.filter(
-      update => update.sessionUpdate === 'agent_message_chunk' && update.content?.text === 'Launch reply'
-    ).length,
-    1
-  )
-  assert.equal(
-    childUpdatesAfterResume.filter(
-      update => update.sessionUpdate === 'agent_message_chunk' && update.content?.text === 'Resumed reply'
-    ).length,
-    1
-  )
+  assert.notEqual(resumeParentMessages[0]!.messageId, initialParentMessage[0]!.messageId)
+  const childUpdatesAfterResume = childUpdates(published, resumeId)
+
   assert.equal(
     childUpdatesAfterResume.some(
       update => update.sessionUpdate === 'config_option_update' && JSON.stringify(update).includes('claude-sonnet')
     ),
     true
   )
-  assert.deepEqual(childAnnouncements(published, childId).at(-1)?.state, { state: 'running' })
+  assert.deepEqual(childAnnouncements(published, resumeId).at(-1)?.state, { state: 'running' })
   const summariesAfterResume = summaryUpdates(published)
   assert.equal(
-    summariesAfterResume.every(update => update.toolCallId === 'subagent-summary:parent-1:tc-old'),
+    summariesAfterResume.some(update => update.toolCallId === 'subagent-summary:parent-1:tc-old'),
     true
   )
   assert.equal(
     summariesAfterResume.some(update => update.toolCallId === 'subagent-summary:parent-1:tc-resume'),
-    false
+    true
   )
   const wire = JSON.stringify(published)
   for (const marker of [
@@ -6656,7 +6666,7 @@ test('subagents: trusted ordinary async resume reuses the first child entry and 
   )
   t.mock.timers.tick(1_000)
   assert.equal(
-    childUpdates(published, childId).filter(
+    childUpdates(published, resumeId).filter(
       update => update.sessionUpdate === 'agent_message_chunk' && update.content?.text === 'Live resumed reply'
     ).length,
     1
@@ -6679,12 +6689,12 @@ test('subagents: trusted ordinary async resume reuses the first child entry and 
     ]
   })
   t.mock.timers.tick(1_000)
-  assert.deepEqual(childAnnouncements(published, childId).at(-1)?.state, { state: 'idle', stopReason: 'end_turn' })
-  assert.equal(summaryUpdates(published).at(-1)?.toolCallId, 'subagent-summary:parent-1:tc-old')
+  assert.deepEqual(childAnnouncements(published, resumeId).at(-1)?.state, { state: 'idle', stopReason: 'end_turn' })
+  assert.equal(summaryUpdates(published).at(-1)?.toolCallId, 'subagent-summary:parent-1:tc-resume')
   assert.equal(summaryUpdates(published).at(-1)?.status, 'completed')
 })
 
-test('subagents: resume chains reuse one entry whether resuming the original or the resumed run', t => {
+test('subagents: resume chains open one window per follow-up whether resuming the original or the resumed run', t => {
   for (const scenario of [
     { name: 'resume latest', mode: 'latest' as const, originalRun: '22222222-aaaa-bbbb-cccc-1234567890ab' },
     {
@@ -6771,30 +6781,16 @@ test('subagents: resume chains reuse one entry whether resuming the original or 
     tracker.onToolStart('tc-resume-3', 'subagent_resume', { id: secondArgs, message: 'third' })
     tracker.onToolEnd('tc-resume-3', { details: resumeDetails(run3, dirs.get(run3)!) }, false)
 
-    assert.deepEqual(allChildIds(published), [childId], scenario.name)
     assert.deepEqual(
-      finalSessionMessages(published, childId).map(message => message.text),
-      ['Chain task', 'second', 'third'],
+      assertRoundWindows(published, [
+        ['tc-launch', 'Chain task'],
+        ['tc-resume-2', 'second'],
+        ['tc-resume-3', 'third']
+      ]),
+      [['Reply 1'], ['Reply 2'], ['Reply 3']],
       scenario.name
     )
-    const childWire = childUpdates(published, childId)
-    for (const reply of ['Reply 1', 'Reply 2', 'Reply 3']) {
-      assert.equal(
-        childWire.filter(update => update.sessionUpdate === 'agent_message_chunk' && update.content?.text === reply)
-          .length,
-        1,
-        `${scenario.name} ${reply}`
-      )
-    }
-    const parentMessages = finalSessionMessages(published, 'parent-1').filter(
-      message => message.recipientSessionId === childId
-    )
-    assert.equal(parentMessages.length, 1, scenario.name)
-    assert.equal(
-      summaryUpdates(published).every(update => update.toolCallId === 'subagent-summary:parent-1:tc-launch'),
-      true,
-      scenario.name
-    )
+    assert.equal(new Set(summaryUpdates(published).map(update => update.toolCallId)).size, 3, scenario.name)
     const wire = JSON.stringify(published)
     assert.equal(wire.includes('reviving a previous subagent'), false, scenario.name)
     assert.equal(wire.includes(childFile), false, scenario.name)
@@ -6952,7 +6948,7 @@ test('subagents: resume tracking waits for missing status and rejects untrusted 
   t.mock.timers.tick(1_000)
   assert.deepEqual(
     finalSessionMessages(published, waitingChildId).map(message => message.text),
-    [NEUTRAL_DELEGATION_TEXT]
+    ['go']
   )
 })
 
@@ -7225,7 +7221,7 @@ test('subagents: resume initial running state retries missing relation or child 
   t.mock.timers.tick(1_000)
   assert.deepEqual(
     finalSessionMessages(published, 'subagent:parent-1:tc-initial:0').map(message => message.text),
-    [NEUTRAL_DELEGATION_TEXT]
+    ['go']
   )
 
   const delayedDir = makeAsyncDir(t, 'delayed-run')
@@ -7262,7 +7258,7 @@ test('subagents: resume initial running state retries missing relation or child 
   t.mock.timers.tick(1_000)
   assert.deepEqual(
     finalSessionMessages(published, 'subagent:parent-1:tc-delayed:0').map(message => message.text),
-    [NEUTRAL_DELEGATION_TEXT]
+    ['go']
   )
 })
 
@@ -7530,10 +7526,10 @@ test('subagents: resume source resolution requires a unique trusted run, prefix 
   })
   tracker.onToolStart('tc-alias', 'subagent_resume', { id: 'tc-a', message: 'alias follow-up' })
   tracker.onToolEnd('tc-alias', { details: resumeDetails('alias-resume', aliasDir) }, false)
-  assert.deepEqual(allChildIds(published), [childIdA, childIdB])
+  assert.deepEqual(allChildIds(published), [childIdA, childIdB, 'subagent:parent-1:tc-alias:0'])
   assert.deepEqual(
-    finalSessionMessages(published, childIdA).map(message => message.text),
-    ['A task', 'alias follow-up']
+    finalSessionMessages(published, 'subagent:parent-1:tc-alias:0').map(message => message.text),
+    ['alias follow-up']
   )
   assert.deepEqual(
     finalSessionMessages(published, childIdB).map(message => message.text),
@@ -7547,6 +7543,75 @@ test('subagents: resume source resolution requires a unique trusted run, prefix 
   assert.equal(degradedWire.includes('reviving a previous subagent'), false)
   assert.equal(degradedWire.includes(childA), false)
   assert.equal(degradedWire.includes('Original run:'), false)
+})
+
+test('subagents: resume without a retained cursor isolates a unique follow-up and rejects duplicate boundaries', t => {
+  for (const duplicate of [false, true]) {
+    const fixture = makeParent(t)
+    const published: Published[] = []
+    const tracker = createTracker(fixture, { published })
+    t.after(() => tracker.dispose())
+    const reply = (text: string) => ({
+      type: 'message',
+      message: { role: 'assistant', content: [{ type: 'text', text }] }
+    })
+    const file = writeChild(fixture, 'orphan.jsonl', [reply('Previous answer')])
+    const followUp = (message: string) => ({
+      type: 'message',
+      message: { role: 'user', content: buildRevivalPrompt({ runId: 'missing-source', sessionFile: file, message }) }
+    })
+    appendFileSync(
+      file,
+      jsonl(
+        followUp(duplicate ? 'continue' : 'earlier'),
+        reply('Previous round'),
+        followUp('continue'),
+        reply('Current answer'),
+        followUp('later'),
+        reply('Future answer')
+      )
+    )
+    const runId = `independent-${duplicate}`
+    const dir = makeAsyncDir(t, runId)
+    writeStatus(dir, {
+      runId,
+      sessionId: 'parent-1',
+      revivedFrom: 'missing-source',
+      state: 'complete',
+      steps: [{ agent: 'worker', status: 'complete', sessionFile: file, finalOutput: 'Current fallback' }]
+    })
+    tracker.onToolStart('tc-resume', 'subagent_resume', { id: 'missing-source', message: 'continue' })
+    tracker.onToolEnd('tc-resume', { details: resumeDetails(runId, dir) }, false)
+    assert.deepEqual(assertRoundWindows(published, [['tc-resume', 'continue']]), [
+      [duplicate ? 'Current fallback' : 'Current answer']
+    ])
+  }
+})
+
+test('subagents: a partial final line keeps the resume fallback in its own window', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const fixture = makeParent(t)
+  const file = writeChild(fixture, 'partial.jsonl', [])
+  const prompt = buildRevivalPrompt({ runId: 'previous', sessionFile: file, message: 'continue' })
+  appendFileSync(file, jsonl({ type: 'message', message: { role: 'user', content: prompt } }) + '{"type":"message"')
+  const published: Published[] = []
+  const tracker = createTracker(fixture, { published, pollIntervalMs: 1000 })
+  t.after(() => tracker.dispose())
+  const dir = makeAsyncDir(t, 'partial-run')
+  writeStatus(dir, {
+    runId: 'partial-run',
+    sessionId: 'parent-1',
+    revivedFrom: 'previous',
+    state: 'complete',
+    steps: [{ agent: 'worker', status: 'complete', sessionFile: file, finalOutput: 'Round result' }]
+  })
+  tracker.onToolStart('tc-partial', 'subagent_resume', { id: 'previous', message: 'continue' })
+  tracker.onToolEnd('tc-partial', { details: resumeDetails('partial-run', dir) }, false)
+  assert.deepEqual(assertRoundWindows(published, [['tc-partial', 'continue']]), [[]])
+  appendFileSync(file, ',"message":{"role":"assistant","content":[]}}\n')
+  t.mock.timers.tick(1000)
+  await drain()
+  assert.deepEqual(assertRoundWindows(published, [['tc-partial', 'continue']]), [['Round result']])
 })
 
 test('subagents: trusted resume without new visible JSONL falls back once with result or neutral status', t => {
@@ -7589,21 +7654,14 @@ test('subagents: trusted resume without new visible JSONL falls back once with r
   })
   tracker.onToolStart('tc-resume', 'subagent_resume', { id: 'fallback-old', message: 'No output round' })
   tracker.onToolEnd('tc-resume', { details: resumeDetails('fallback-new', newDir) }, false)
-  const childId = 'subagent:parent-1:tc-old:0'
-  assert.deepEqual(allChildIds(published), [childId])
   assert.deepEqual(
-    finalSessionMessages(published, childId).map(message => message.text),
-    ['Initial task', 'No output round']
+    assertRoundWindows(published, [
+      ['tc-old', 'Initial task'],
+      ['tc-resume', 'No output round']
+    ]),
+    [['Launch reply'], ['Resume final result']]
   )
-  const chunks = childUpdates(published, childId)
-    .filter(update => update.sessionUpdate === 'agent_message_chunk')
-    .map(update => update.content?.text)
-  assert.equal(chunks.filter(text => text === 'Launch reply').length, 1)
-  assert.equal(chunks.filter(text => text === 'Resume final result').length, 1)
-  assert.equal(
-    summaryUpdates(published).every(update => update.toolCallId === 'subagent-summary:parent-1:tc-old'),
-    true
-  )
+  assert.equal(summaryUpdates(published).at(-1)?.toolCallId, 'subagent-summary:parent-1:tc-resume')
 
   // A verified boundary with no visible records after it also falls back once with a neutral status.
   const neutralFixture = makeParent(t)
@@ -7663,11 +7721,11 @@ test('subagents: trusted resume without new visible JSONL falls back once with r
     message: 'Empty round'
   })
   neutralTracker.onToolEnd('tc-neutral-resume', { details: resumeDetails('neutral-new', neutralNew) }, false)
-  const neutralChildId = 'subagent:parent-1:tc-neutral-old:0'
-  assert.deepEqual(allChildIds(neutralPublished), [neutralChildId])
+  const neutralChildId = 'subagent:parent-1:tc-neutral-resume:0'
+  assert.deepEqual(allChildIds(neutralPublished), ['subagent:parent-1:tc-neutral-old:0', neutralChildId])
   assert.deepEqual(
     finalSessionMessages(neutralPublished, neutralChildId).map(message => message.text),
-    ['Neutral initial', 'Empty round']
+    ['Empty round']
   )
   assert.equal(
     childUpdates(neutralPublished, neutralChildId).filter(
@@ -7710,7 +7768,7 @@ test('subagents: overlapping concurrent resume only updates its own tool record 
   t.after(() => tracker.dispose())
   tracker.onToolStart('tc-old', 'subagent', { agent: 'worker', task: 'Initial task', async: true })
   tracker.onToolEnd('tc-old', { details: resumeDetails('overlap-old', oldDir) }, false)
-  const childId = 'subagent:parent-1:tc-old:0'
+  const childId = 'subagent:parent-1:tc-resume-active:0'
 
   appendFileSync(
     childFile,
@@ -7757,7 +7815,7 @@ test('subagents: overlapping concurrent resume only updates its own tool record 
   tracker.onToolEnd('tc-resume-overlap', { details: resumeDetails('overlap-rejected', overlapDir) }, false)
   assert.equal(published.length, beforeOverlap)
   assert.equal(childUpdates(published, childId).length, childBefore)
-  assert.deepEqual(allChildIds(published), [childId])
+  assert.deepEqual(allChildIds(published), ['subagent:parent-1:tc-old:0', childId])
   assert.equal(
     summaryUpdates(published).some(update => update.toolCallId === 'subagent-summary:parent-1:tc-resume-overlap'),
     false
@@ -7774,7 +7832,7 @@ test('subagents: overlapping concurrent resume only updates its own tool record 
   assert.deepEqual(childAnnouncements(published, childId).at(-1)?.state, { state: 'idle', stopReason: 'end_turn' })
   assert.deepEqual(
     finalSessionMessages(published, childId).map(message => message.text),
-    ['Initial task', 'active round']
+    ['active round']
   )
 })
 
@@ -7846,23 +7904,18 @@ test('subagents: history replay stops before malformed or missing boundaries and
     tracker.prepareReplay(calls)
     for (const call of calls) tracker.replay(call.toolCallId, call.args, call.result, call.toolName)
     tracker.resume()
-    const childId = 'subagent:parent-1:tc-old:0'
-    assert.deepEqual(allChildIds(published), [childId])
     assert.deepEqual(
-      finalSessionMessages(published, childId).map(message => message.text),
-      ['Initial task', 'go']
+      assertRoundWindows(published, [
+        ['tc-old', 'Initial task'],
+        ['tc-resume', 'go']
+      ]),
+      [['Launch reply'], ['Round 2 fallback']]
     )
-    const chunks = childUpdates(published, childId)
-      .filter(update => update.sessionUpdate === 'agent_message_chunk')
-      .map(update => update.content?.text)
-    assert.equal(chunks.filter(text => text === 'Launch reply').length, 1)
-    assert.equal(chunks.includes('Round 2 fallback'), true)
-    assert.equal(chunks.includes('Future malformed reply'), false)
     const wire = JSON.stringify(published)
     assert.equal(wire.includes('reviving a previous subagent'), false)
     assert.equal(wire.includes('Original run:'), false)
     assert.equal(wire.includes(childFile), false)
-    assert.equal(finalSessionMessages(published, 'parent-1').length, 1)
+    assert.equal(finalSessionMessages(published, 'parent-1').length, 2)
   }
 
   {
@@ -7929,19 +7982,13 @@ test('subagents: history replay stops before malformed or missing boundaries and
     tracker.prepareReplay(calls)
     for (const call of calls) tracker.replay(call.toolCallId, call.args, call.result, call.toolName)
     tracker.resume()
-    const childId = 'subagent:parent-1:tc-old:0'
-    assert.deepEqual(allChildIds(published), [childId])
     assert.deepEqual(
-      finalSessionMessages(published, childId).map(message => message.text),
-      ['Initial task', 'go']
+      assertRoundWindows(published, [
+        ['tc-old', 'Initial task'],
+        ['tc-resume', 'go']
+      ]),
+      [['Old result'], ['Resume result']]
     )
-    const chunks = childUpdates(published, childId)
-      .filter(update => update.sessionUpdate === 'agent_message_chunk')
-      .map(update => update.content?.text)
-    assert.equal(chunks.includes('Old result'), true)
-    assert.equal(chunks.includes('Resume result'), true)
-    assert.equal(chunks.includes('Future raw reply'), false)
-    assert.equal(chunks.includes('Launch reply'), false)
   }
 })
 
@@ -8031,23 +8078,18 @@ test('subagents: same-source same-text resume records are ambiguous and are neve
   tracker.prepareReplay(calls)
   for (const call of calls) tracker.replay(call.toolCallId, call.args, call.result, call.toolName)
   tracker.resume()
-  const childId = 'subagent:parent-1:tc-old:0'
-  assert.deepEqual(allChildIds(published), [childId])
   assert.deepEqual(
-    finalSessionMessages(published, childId).map(message => message.text),
-    ['Initial task', 'same', 'same']
+    assertRoundWindows(published, [
+      ['tc-old', 'Initial task'],
+      ['tc-r1', 'same'],
+      ['tc-r2', 'same']
+    ]),
+    [['Launch reply'], ['First fallback'], ['Second fallback']]
   )
-  const chunks = childUpdates(published, childId)
-    .filter(update => update.sessionUpdate === 'agent_message_chunk')
-    .map(update => update.content?.text)
-  assert.equal(chunks.includes('Launch reply'), true)
-  assert.equal(chunks.includes('Ambiguous reply'), false)
-  assert.equal(chunks.includes('First fallback'), true)
-  assert.equal(chunks.includes('Second fallback'), true)
   assert.equal(JSON.stringify(published).includes('reviving a previous subagent'), false)
 })
 
-test('subagents: same-name different subagents keep separate entries and only the resumed child reuses its window', t => {
+test('subagents: same-name different subagents keep separate entries and resume opens its own window', t => {
   const fixture = makeParent(t)
   const childA = writeChild(fixture, 'same-name-a.jsonl', [
     {
@@ -8134,10 +8176,10 @@ test('subagents: same-name different subagents keep separate entries and only th
   })
   tracker.onToolStart('tc-resume-a', 'subagent_resume', { id: 'same-name-run-a', message: 'Follow A' })
   tracker.onToolEnd('tc-resume-a', { details: resumeDetails('same-name-resume-a', resumeDir) }, false)
-  assert.deepEqual(allChildIds(published), [childIdA, childIdB])
+  assert.deepEqual(allChildIds(published), [childIdA, childIdB, 'subagent:parent-1:tc-resume-a:0'])
   assert.deepEqual(
-    finalSessionMessages(published, childIdA).map(message => message.text),
-    ['Shared task', 'Follow A']
+    finalSessionMessages(published, 'subagent:parent-1:tc-resume-a:0').map(message => message.text),
+    ['Follow A']
   )
   assert.deepEqual(
     finalSessionMessages(published, childIdB).map(message => message.text),
@@ -8151,7 +8193,7 @@ test('subagents: same-name different subagents keep separate entries and only th
   assert.equal(parentMessages.filter(message => message.recipientSessionId === childIdA).length, 1)
   assert.equal(parentMessages.filter(message => message.recipientSessionId === childIdB).length, 1)
   assert.equal(
-    summaryUpdates(published).every(update => !String(update.toolCallId).includes('tc-resume-a')),
+    summaryUpdates(published).some(update => String(update.toolCallId).includes('tc-resume-a')),
     true
   )
 })
@@ -8209,8 +8251,8 @@ test('subagents: resumed edit diffs stay single and truncated or replaced files 
   tracker.onToolStart('tc-old', 'subagent', { agent: 'worker', task: 'Edit task', async: true })
   tracker.onToolEnd('tc-old', { details: resumeDetails('diff-old', oldDir) }, false)
   const childId = 'subagent:parent-1:tc-old:0'
-  const diffUpdates = (predicateToolCallId: string) =>
-    childUpdates(published, childId).filter(
+  const diffUpdates = (predicateToolCallId: string, id = childId) =>
+    childUpdates(published, id).filter(
       update =>
         update.sessionUpdate === 'tool_call_update' &&
         (update as any).toolCallId === predicateToolCallId &&
@@ -8270,13 +8312,15 @@ test('subagents: resumed edit diffs stay single and truncated or replaced files 
   })
   tracker.onToolStart('tc-resume', 'subagent_resume', { id: 'diff-old', message: 'Next edit' })
   tracker.onToolEnd('tc-resume', { details: resumeDetails('diff-new', newDir) }, false)
-  assert.deepEqual(allChildIds(published), [childId])
+  const resumeId = 'subagent:parent-1:tc-resume:0'
+  assertRoundWindows(published, [
+    ['tc-old', 'Edit task'],
+    ['tc-resume', 'Next edit']
+  ])
   assert.equal(diffUpdates('edit-1').length, 1)
-  assert.equal(diffUpdates('edit-2').length, 1)
-  assert.deepEqual(
-    finalSessionMessages(published, childId).map(message => message.text),
-    ['Edit task', 'Next edit']
-  )
+  assert.equal(diffUpdates('edit-2').length, 0)
+  assert.equal(diffUpdates('edit-1', resumeId).length, 0)
+  assert.equal(diffUpdates('edit-2', resumeId).length, 1)
 
   for (const mode of ['truncate', 'replace'] as const) {
     const degradeFixture = makeParent(t)
@@ -8789,25 +8833,16 @@ test('subagents: replay stops at hidden or unverifiable resume boundaries before
   tracker.prepareReplay(calls)
   for (const call of calls) tracker.replay(call.toolCallId, call.args, call.result, call.toolName)
   tracker.resume()
-  const childId = 'subagent:parent-1:tc-old:0'
-  assert.deepEqual(allChildIds(published), [childId])
-  assert.deepEqual(
-    finalSessionMessages(published, childId).map(message => message.text),
-    ['Initial task', 'second', 'third']
-  )
-  const chunks = childUpdates(published, childId)
-    .filter(update => update.sessionUpdate === 'agent_message_chunk')
-    .map(update => update.content?.text)
-  assert.equal(chunks.filter(text => text === 'Second reply').length, 1)
-  assert.equal(chunks.includes('Third fallback'), true)
-  assert.equal(chunks.includes('FUTURE_HIDDEN_REPLY'), false)
+  const rounds = assertRoundWindows(published, [
+    ['tc-old', 'Initial task'],
+    ['tc-r2', 'second'],
+    ['tc-r3', 'third']
+  ])
+  assert.deepEqual(rounds.slice(1), [['Second reply'], ['Third fallback']])
+  assert.equal(rounds.flat().includes('FUTURE_HIDDEN_REPLY'), false)
   const wire = JSON.stringify(published)
   assert.equal(wire.includes('reviving a previous subagent'), false)
   assert.equal(wire.includes(childFile), false)
-  assert.equal(
-    finalSessionMessages(published, 'parent-1').filter(message => message.recipientSessionId === childId).length,
-    1
-  )
 })
 
 test('subagents: independent resume decision never re-merges or drops an announced window', async t => {
@@ -9032,7 +9067,7 @@ test('subagents: resume reuse rejects workflow and truncated status evidence and
   const truncatedId = 'subagent:parent-1:tc-truncated:0'
   assert.equal(allChildIds(published).includes(truncatedId), true)
 
-  // A compliant ordinary async resume still reuses the original window.
+  // A compliant ordinary async resume still opens its own window.
   const normalDir = makeAsyncDir(t, 'qualification-normal')
   writeStatus(normalDir, {
     runId: 'qualification-normal',
@@ -9044,11 +9079,11 @@ test('subagents: resume reuse rejects workflow and truncated status evidence and
   tracker.onToolStart('tc-normal', 'subagent_resume', { id: run1, message: 'second' })
   tracker.onToolEnd('tc-normal', { details: resumeDetails('qualification-normal', normalDir) }, false)
   assert.deepEqual(
-    finalSessionMessages(published, originalId).map(message => message.text),
-    ['Initial task', 'second']
+    finalSessionMessages(published, 'subagent:parent-1:tc-normal:0').map(message => message.text),
+    ['second']
   )
   assert.equal(
-    childUpdates(published, originalId).filter(
+    childUpdates(published, 'subagent:parent-1:tc-normal:0').filter(
       update => update.sessionUpdate === 'agent_message_chunk' && update.content?.text === 'Second reply'
     ).length,
     1
@@ -9176,7 +9211,7 @@ test('subagents: late old-round updates and terminal status never overwrite the 
   tracker.onToolStart('tc-old', 'subagent', { agent: 'worker', task: 'Initial task', async: true })
   tracker.onToolEnd('tc-old', { details: resumeDetails('late-old-run', oldDir) }, false)
   await drain()
-  const childId = 'subagent:parent-1:tc-old:0'
+  const childId = 'subagent:parent-1:tc-resume:0'
 
   appendFileSync(
     childFile,
@@ -9209,7 +9244,7 @@ test('subagents: late old-round updates and terminal status never overwrite the 
   tracker.onToolStart('tc-resume', 'subagent_resume', { id: 'late-old-run', message: 'second' })
   tracker.onToolEnd('tc-resume', { details: resumeDetails('late-new-run', newDir) }, false)
   await drain()
-  assert.deepEqual(allChildIds(published), [childId])
+  assert.deepEqual(allChildIds(published), ['subagent:parent-1:tc-old:0', childId])
   assert.deepEqual(childAnnouncements(published, childId).at(-1)?.state, { state: 'running' })
 
   // Late updates and terminal data from the retired launch round must not reach the active round.
@@ -9285,7 +9320,7 @@ test('subagents: late old-round updates and terminal status never overwrite the 
   })
   assert.deepEqual(
     finalSessionMessages(published, childId).map(message => message.text),
-    ['Initial task', 'second']
+    ['second']
   )
   assert.equal(
     childUpdates(published, childId).filter(
@@ -9328,7 +9363,7 @@ test('subagents: live resume stops at a hidden boundary before future replies re
   tracker.onToolStart('tc-old', 'subagent', { agent: 'worker', task: 'Initial task', async: true })
   tracker.onToolEnd('tc-old', { details: resumeDetails(run1, oldDir) }, false)
   await drain()
-  const childId = 'subagent:parent-1:tc-old:0'
+  const childId = 'subagent:parent-1:tc-resume:0'
 
   appendFileSync(
     childFile,
@@ -9363,7 +9398,7 @@ test('subagents: live resume stops at a hidden boundary before future replies re
   await drain()
   assert.deepEqual(
     finalSessionMessages(published, childId).map(message => message.text),
-    ['Initial task', 'second']
+    ['second']
   )
   assert.equal(
     childUpdates(published, childId).filter(

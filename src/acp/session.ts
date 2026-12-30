@@ -31,7 +31,13 @@ import {
   bashTerminalOutputMeta,
   isBashTool
 } from './translate/bash.js'
-import { getToolPath, toToolCallLocations, toToolKind, toolResultToText } from './translate/pi-tools.js'
+import {
+  getToolPath,
+  toToolCallLocations,
+  toToolCallTitle,
+  toToolKind,
+  toolResultToText
+} from './translate/pi-tools.js'
 import { displayedCustomMessageText, isSavedCustomMessage } from './translate/pi-messages.js'
 import { BackgroundBashTracker, isBackgroundTaskNotificationMessage } from './translate/background-bash.js'
 import type { NotificationRouting } from './translate/notification-routing.js'
@@ -1269,6 +1275,7 @@ export class PiAcpSession {
 
             const locations =
               ame.type === 'toolcall_end' ? toToolCallLocations(toolName, rawInput, this.cwd) : undefined
+            const title = toolName === 'read' && locations ? toToolCallTitle(toolName, locations) : undefined
             const existingStatus = this.currentToolCalls.get(toolCallId)
             // Keep the status already reported for this call.
             const status = existingStatus ?? 'pending'
@@ -1289,7 +1296,7 @@ export class PiAcpSession {
               this.emit({
                 sessionUpdate: 'tool_call',
                 toolCallId,
-                title: toolName,
+                title: title ?? toolName,
                 kind: toToolKind(toolName),
                 status,
                 locations,
@@ -1301,6 +1308,7 @@ export class PiAcpSession {
               this.emit({
                 sessionUpdate: 'tool_call_update',
                 toolCallId,
+                ...(title ? { title } : {}),
                 status,
                 locations,
                 rawInput
@@ -1372,7 +1380,7 @@ export class PiAcpSession {
           this.emit({
             sessionUpdate: 'tool_call',
             toolCallId,
-            title: toolName,
+            title: toToolCallTitle(toolName, locations),
             kind: toToolKind(toolName),
             status: 'in_progress',
             locations,
@@ -1383,6 +1391,7 @@ export class PiAcpSession {
           this.emit({
             sessionUpdate: 'tool_call_update',
             toolCallId,
+            ...(toolName === 'read' && locations ? { title: toToolCallTitle(toolName, locations) } : {}),
             status: 'in_progress',
             locations,
             rawInput: args

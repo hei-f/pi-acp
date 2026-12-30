@@ -41,7 +41,13 @@ import type { FormElicitationSupport } from './extension-ui-form.js'
 import { PiRpcProcess, PiRpcSpawnError } from '../pi-rpc/process.js'
 import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
 import { displayedCustomMessageText, piAssistantReplayChunks, piUserReplayBlocks } from './translate/pi-messages.js'
-import { toToolCallLocations, toToolKind, toolResultToText, toolTextContent } from './translate/pi-tools.js'
+import {
+  toToolCallLocations,
+  toToolCallTitle,
+  toToolKind,
+  toolResultToText,
+  toolTextContent
+} from './translate/pi-tools.js'
 import type { NotificationRouting } from './translate/notification-routing.js'
 import {
   bashCommand,
@@ -1238,15 +1244,16 @@ export class PiAcpAgent {
           for (const call of orphanCalls) {
             emittedOrphanToolCalls.add(call.id)
             const isBash = isBashTool(call.name)
+            const locations = toToolCallLocations(call.name, call.arguments, params.cwd)
             await this.conn.sessionUpdate({
               sessionId: session.sessionId,
               update: {
                 sessionUpdate: 'tool_call',
                 toolCallId: call.id,
-                title: isBash ? (bashCommand(call.arguments) ?? call.name) : call.name,
+                title: isBash ? (bashCommand(call.arguments) ?? call.name) : toToolCallTitle(call.name, locations),
                 kind: toToolKind(call.name),
                 status: 'failed',
-                locations: toToolCallLocations(call.name, call.arguments, params.cwd),
+                locations,
                 rawInput: call.arguments ?? null
               }
             })
@@ -1308,15 +1315,16 @@ export class PiAcpAgent {
           const subagentKind = subagentToolKind(toolName)
           const subagentTracked = this.supportsSubagents && subagentKind !== null
           // Create a synthetic ACP tool call to render historic tool usage.
+          const locations = toToolCallLocations(toolName, toolInput, params.cwd)
           await this.conn.sessionUpdate({
             sessionId: session.sessionId,
             update: {
               sessionUpdate: 'tool_call',
               toolCallId,
-              title: toolName,
+              title: toToolCallTitle(toolName, locations),
               kind: toToolKind(toolName),
               status: isError ? 'failed' : 'completed',
-              locations: toToolCallLocations(toolName, toolInput, params.cwd),
+              locations,
               rawInput: toolInput ?? null,
               ...(subagentTracked ? {} : { rawOutput: m })
             }

@@ -12,7 +12,7 @@ import {
   unlinkSync,
   writeFileSync
 } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   absolutePathString,
@@ -229,7 +229,7 @@ test('subagent-transcript: ChildTranscript keeps visible assistant text and filt
   const toolCall = updates[1] as any
   assert.equal(toolCall.sessionUpdate, 'tool_call')
   assert.equal(toolCall.toolCallId, 'tc-1')
-  assert.equal(toolCall.title, 'read')
+  assert.equal(toolCall.title, 'read /work/src/a.ts')
   assert.equal(toolCall.kind, 'read')
   assert.deepEqual(toolCall.locations, [{ path: '/work/src/a.ts', line: 4 }])
   assert.deepEqual(toolCall.rawInput, { path: 'src/a.ts', offset: 4 })
@@ -1178,6 +1178,32 @@ test('subagent-transcript: ChildSessionTailer treats unreadable files as no upda
   }
 })
 
+test('subagent-transcript: read titles identify skill directories and omit hidden paths', () => {
+  const transcript = new ChildTranscript()
+  const calls = transcript.translate(
+    {
+      role: 'assistant',
+      content: [
+        { type: 'toolCall', id: 'skill', name: 'read', arguments: { file_path: '/skills/bigfish/SKILL.md' } },
+        { type: 'toolCall', id: 'cwd', name: 'read', arguments: { path: 'SKILL.md' } },
+        { type: 'toolCall', id: 'doc', name: 'read', arguments: { path: 'docs/SKILL.md.bak' } },
+        { type: 'toolCall', id: 'hidden', name: 'read', arguments: { hidden: true, path: '/SECRET/SKILL.md' } }
+      ]
+    },
+    '/skills/fishpond'
+  )
+  assert.deepEqual(
+    calls.map(call => ('title' in call ? call.title : undefined)),
+    [
+      'read skill bigfish · /skills/bigfish/SKILL.md',
+      'read skill fishpond · /skills/fishpond/SKILL.md',
+      'read /skills/fishpond/docs/SKILL.md.bak',
+      'read'
+    ]
+  )
+  assert.ok(!JSON.stringify(calls).includes('SECRET'))
+})
+
 test('pi-tools: path, location and kind helpers cover read and write tool inputs', async () => {
   const { getToolPath, toToolCallLocations, toToolKind } = await import('../../src/acp/translate/pi-tools.js')
   assert.equal(getToolPath({ path: 'a.ts' }), 'a.ts')
@@ -1185,6 +1211,11 @@ test('pi-tools: path, location and kind helpers cover read and write tool inputs
   assert.equal(getToolPath({}), undefined)
   assert.equal(getToolPath(null), undefined)
 
+  assert.deepEqual(toToolCallLocations('read', { path: '~/skills/demo/SKILL.md' }, '/work'), [
+    { path: join(homedir(), 'skills/demo/SKILL.md') }
+  ])
+  assert.deepEqual(toToolCallLocations('read', { path: 'file:///work/a%20b.ts' }, '/work'), [{ path: '/work/a b.ts' }])
+  assert.equal(toToolCallLocations('read', { path: 'file:///bad%ZZ' }, '/work'), undefined)
   assert.equal(toToolCallLocations('read', {}, '/work'), undefined)
   assert.deepEqual(toToolCallLocations('read', { path: 'a.ts', offset: 3 }, '/work'), [{ path: '/work/a.ts', line: 3 }])
   assert.deepEqual(toToolCallLocations('read', { path: '/abs/a.ts', offset: 0 }, '/work'), [{ path: '/abs/a.ts' }])

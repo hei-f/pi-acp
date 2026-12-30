@@ -3633,7 +3633,7 @@ test('component: load replay keeps the newest subagent card snapshot over an old
 
 // --- subagent resume ---
 
-test('component: PiAcpSession reuses the first child window on live resume and routes its completion', async t => {
+test('component: PiAcpSession opens a separate child window on live resume and routes its completion', async t => {
   const fixture = makeFixture(t, 'parent-resume')
   const childFile = writeChildFile(fixture, 'shared.jsonl', [
     {
@@ -3770,40 +3770,41 @@ test('component: PiAcpSession reuses the first child window on live resume and r
   assert.ok(resumeResult)
   assert.match((resumeResult!.update as any).content[0].content.text, /Revived worker subagent from old-run\./)
 
+  const resumedId = 'subagent:parent-resume:tc-resume:0'
   const childIds = [...new Set(subagentUpdates(conn).map(update => update.sessionId))]
-  assert.deepEqual(childIds, [childId])
-  assert.deepEqual(
-    finalSessionMessages(conn.updates, childId).map(message => message.text),
-    ['Initial task', 'Continue task']
-  )
-  const childWire = childUpdates(conn, childId)
-  for (const reply of ['Launch reply', 'Resumed reply']) {
-    assert.equal(
-      childWire.filter(update => update.sessionUpdate === 'agent_message_chunk' && update.content?.text === reply)
-        .length,
-      1,
-      reply
+  assert.deepEqual(childIds, [childId, resumedId])
+  for (const [id, task, reply] of [
+    [childId, 'Initial task', 'Launch reply'],
+    [resumedId, 'Continue task', 'Resumed reply']
+  ] as const) {
+    assert.deepEqual(
+      finalSessionMessages(conn.updates, id).map(message => message.text),
+      [task]
+    )
+    assert.deepEqual(
+      childUpdates(conn, id)
+        .filter(update => update.sessionUpdate === 'agent_message_chunk')
+        .map(update => update.content.text),
+      [reply]
     )
   }
-  assert.deepEqual(
+  const stateOf = (id: string) =>
     subagentUpdates(conn)
-      .filter(update => update.sessionId === childId)
-      .at(-1)?.state,
-    {
-      state: 'running'
-    }
-  )
-  assert.equal(
-    childWire.some(
+      .filter(update => update.sessionId === id)
+      .at(-1)?.state
+  assert.deepEqual(stateOf(childId), { state: 'idle', stopReason: 'end_turn' })
+  assert.deepEqual(stateOf(resumedId), { state: 'running' })
+  const hasFooter = (id: string) =>
+    childUpdates(conn, id).some(
       update => update.sessionUpdate === 'config_option_update' && JSON.stringify(update).includes('claude-sonnet')
-    ),
-    true
+    )
+  assert.equal(hasFooter(childId), false)
+  assert.equal(hasFooter(resumedId), true)
+  assert.deepEqual(
+    [...new Set(summaryUpdates(conn).map(update => update.toolCallId))],
+    ['subagent-summary:parent-resume:tc-old', 'subagent-summary:parent-resume:tc-resume']
   )
-  assert.equal(
-    summaryUpdates(conn).every(update => (update as any).toolCallId === 'subagent-summary:parent-resume:tc-old'),
-    true
-  )
-  assert.equal(countParentWindowEntries(conn, 'parent-resume', [childId]).total, 1)
+  assert.equal(countParentWindowEntries(conn, 'parent-resume', childIds).total, 2)
   const wire = JSON.stringify(conn.updates)
   for (const marker of [
     'reviving a previous subagent',
@@ -3931,6 +3932,12 @@ test('component: PiAcpAgent load replays trusted resume cards and keeps untruste
   const childFile = writeChildFile(fixture, 'resume-child.jsonl', [
     {
       type: 'message',
+      id: 'before-resume',
+      timestamp: '2026-01-01T00:00:11.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Previous reply' }] }
+    },
+    {
+      type: 'message',
       id: 'u1',
       timestamp: '2026-01-01T00:00:12.000Z',
       message: {
@@ -4050,10 +4057,11 @@ test('component: PiAcpAgent load replays trusted resume cards and keeps untruste
   assert.equal(replayAnnounce!.update.state, undefined)
   assert.deepEqual(
     finalSessionMessages(conn.updates, trustedChildId).map(message => message.text),
-    [NEUTRAL_DELEGATION_TEXT]
+    ['Continue']
   )
   const trustedChildWire = JSON.stringify(childUpdates(conn, trustedChildId))
   for (const marker of [
+    'Previous reply',
     'Resumed history task',
     'reviving a previous subagent',
     'Original run:',
@@ -4096,7 +4104,7 @@ test('component: PiAcpAgent load replays trusted resume cards and keeps untruste
   )
 })
 
-test('component: PiAcpAgent loadSession replays a resume chain on one child window and reopening stays consistent', async t => {
+test('component: PiAcpAgent loadSession replays a resume chain in separate windows and reopening stays consistent', async t => {
   const fixture = makeFixture(t, 's-chain')
   withEnv(t, { PI_SKIP_VERSION_CHECK: '1' })
   const childFile = writeChildFile(fixture, 'chain.jsonl', [
@@ -4258,39 +4266,41 @@ test('component: PiAcpAgent loadSession replays a resume chain on one child wind
 
   const conns = [await loadOnce('a'), await loadOnce('b')]
   const snapshots = conns.map(conn => {
-    const childId = 'subagent:s-chain:tc-old:0'
-    assert.deepEqual([...new Set(subagentUpdates(conn).map(update => update.sessionId))], [childId])
-    assert.deepEqual(
-      finalSessionMessages(conn.updates, childId).map(message => message.text),
-      ['Initial task', 'second', 'third']
-    )
-    const childWire = childUpdates(conn, childId)
-    const replies = ['Launch reply', 'Reply 2', 'Reply 3'].map(
-      reply =>
-        childWire.filter(update => update.sessionUpdate === 'agent_message_chunk' && update.content?.text === reply)
-          .length
-    )
-    assert.deepEqual(replies, [1, 1, 1])
-    assert.deepEqual(
-      subagentUpdates(conn)
-        .filter(update => update.sessionId === childId)
-        .at(-1)?.state,
-      {
-        state: 'idle',
-        stopReason: 'end_turn'
+    const calls = ['tc-old', 'tc-r2', 'tc-r3']
+    const childIds = calls.map(call => `subagent:s-chain:${call}:0`)
+    assert.deepEqual([...new Set(subagentUpdates(conn).map(update => update.sessionId))], childIds)
+    const rounds = childIds.map((id, index) => {
+      const childWire = childUpdates(conn, id)
+      const messages = finalSessionMessages(conn.updates, id).map(message => message.text)
+      const replies = childWire
+        .filter(update => update.sessionUpdate === 'agent_message_chunk')
+        .map(update => update.content.text)
+      assert.deepEqual(
+        subagentUpdates(conn)
+          .filter(update => update.sessionId === id)
+          .at(-1)?.state,
+        { state: 'idle', stopReason: 'end_turn' }
+      )
+      if (index > 0) {
+        const footer = childWire.filter(update => update.sessionUpdate === 'config_option_update')
+        assert.equal(footer.length, 1)
+        assert.deepEqual(
+          footer[0].configOptions.map((option: { options: { name: string }[] }) => option.options[0]!.name),
+          [`Context: ${index === 1 ? 400 : 500} / 1k tokens`, 'Model: anthropic/claude-sonnet']
+        )
       }
-    )
-    const footer = childWire.filter(update => update.sessionUpdate === 'config_option_update')
-    assert.equal(footer.length, 1)
+      return { messages, replies }
+    })
+    assert.deepEqual(rounds, [
+      { messages: ['Initial task'], replies: ['Launch reply'] },
+      { messages: ['second'], replies: ['Reply 2'] },
+      { messages: ['third'], replies: ['Reply 3'] }
+    ])
     assert.deepEqual(
-      ((footer[0]!.configOptions ?? []) as any[]).map(option => option.options[0].name),
-      ['Context: 500 / 1k tokens', 'Model: anthropic/claude-sonnet']
+      [...new Set(summaryUpdates(conn).map(update => update.toolCallId))],
+      calls.map(call => `subagent-summary:s-chain:${call}`)
     )
-    assert.equal(
-      summaryUpdates(conn).every(update => (update as any).toolCallId === 'subagent-summary:s-chain:tc-old'),
-      true
-    )
-    assert.equal(countParentWindowEntries(conn, 's-chain', [childId]).total, 1)
+    assert.equal(countParentWindowEntries(conn, 's-chain', childIds).total, 3)
     const statusCall = conn.updates.find(
       ({ sessionId, update }) =>
         sessionId === 's-chain' && update.sessionUpdate === 'tool_call' && (update as any).toolCallId === 'tc-status'
@@ -4301,10 +4311,7 @@ test('component: PiAcpAgent loadSession replays a resume chain on one child wind
     for (const marker of ['reviving a previous subagent', 'Original run:', 'Original session file:', childFile]) {
       assert.equal(wire.includes(marker), false, marker)
     }
-    return {
-      messages: finalSessionMessages(conn.updates, childId).map(message => message.text),
-      replies
-    }
+    return rounds
   })
   assert.deepEqual(snapshots[0], snapshots[1])
 })
@@ -4460,30 +4467,28 @@ test('component: replayed resume rounds keep each old message and native edit di
   await agent.loadSession({ sessionId: 's-resume-diff', cwd: fixture.root, mcpServers: [] } as any)
   t.mock.timers.tick(0)
   await flush()
-  const childId = 'subagent:s-resume-diff:tc-edit-old:0'
-  assert.deepEqual([...new Set(subagentUpdates(conn).map(update => update.sessionId))], [childId])
-  assert.deepEqual(
-    finalSessionMessages(conn.updates, childId).map(message => message.text),
-    ['Edit initial', 'Next edit']
-  )
-  const childWire = childUpdates(conn, childId)
-  for (const toolCallId of ['edit-a', 'edit-b']) {
-    assert.equal(
-      childWire.filter(
-        update =>
-          update.sessionUpdate === 'tool_call_update' &&
-          (update as any).toolCallId === toolCallId &&
-          (update as any).content?.[0]?.type === 'diff'
-      ).length,
-      1,
-      toolCallId
+  const childIds = ['subagent:s-resume-diff:tc-edit-old:0', 'subagent:s-resume-diff:tc-edit-resume:0']
+  assert.deepEqual([...new Set(subagentUpdates(conn).map(update => update.sessionId))], childIds)
+  for (const [index, id] of childIds.entries()) {
+    assert.deepEqual(
+      finalSessionMessages(conn.updates, id).map(message => message.text),
+      [index === 0 ? 'Edit initial' : 'Next edit']
     )
+    const childWire = childUpdates(conn, id)
+    const edits = childWire.filter(
+      update => update.sessionUpdate === 'tool_call' && ['edit-a', 'edit-b'].includes(update.toolCallId)
+    )
+    const diffs = childWire.filter(
+      update => update.sessionUpdate === 'tool_call_update' && update.content?.[0]?.type === 'diff'
+    )
+    for (const updates of [edits, diffs]) {
+      assert.deepEqual(
+        updates.map(update => update.toolCallId),
+        [index === 0 ? 'edit-a' : 'edit-b']
+      )
+    }
   }
-  const editCallTitles = childWire.filter(
-    update => update.sessionUpdate === 'tool_call' && ['edit-a', 'edit-b'].includes((update as any).toolCallId)
-  )
-  assert.equal(editCallTitles.length, 2)
-  assert.equal(countParentWindowEntries(conn, 's-resume-diff', [childId]).total, 1)
+  assert.equal(countParentWindowEntries(conn, 's-resume-diff', childIds).total, 2)
   assert.equal(JSON.stringify(conn.updates).includes('reviving a previous subagent'), false)
 })
 

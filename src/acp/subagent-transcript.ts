@@ -13,7 +13,7 @@ import {
   isBashTool
 } from './translate/bash.js'
 import { normalizePiMessageText } from './translate/pi-messages.js'
-import { getToolPath, toToolCallLocations, toToolKind } from './translate/pi-tools.js'
+import { getToolPath, toToolCallLocations, toToolCallTitle, toToolKind } from './translate/pi-tools.js'
 import {
   captureEditPath,
   captureWritePreview,
@@ -475,7 +475,7 @@ export class ChildTranscript {
     return {
       sessionUpdate: 'tool_call',
       toolCallId,
-      title: toolName,
+      title: toToolCallTitle(toolName, locations),
       kind: toToolKind(toolName),
       status: 'in_progress',
       locations,
@@ -787,13 +787,14 @@ export class ChildSessionTailer {
   private lineBytes = 0
   private entrySeq = 0
   private userEntrySeen = false
-  private readonly seenEntryIds = new Set<string>()
+  private seenEntryIds = new Set<string>()
   private readonly chunk = Buffer.allocUnsafe(READ_CHUNK_BYTES)
   private sessionId: string | undefined
   private fileIdentityValue: { dev: number; ino: number } | null = null
   private integrityBroken = false
+  private seekingRevival = false
   private awaitingRevival = false
-  private revivalMatcher: ((prompt: RevivalPrompt) => boolean) | null = null
+  private revivalMatcher: ((prompt: RevivalPrompt, seeking: boolean) => boolean) | null = null
   private revivalOutcome: 'none' | 'pending' | 'verified' | 'failed' = 'none'
   private consumeRevivalWrappers = false
   private stopAtOffset: number | null = null
@@ -821,8 +822,24 @@ export class ChildSessionTailer {
     this.onHiddenUserMessage = opts.onHiddenUserMessage
   }
 
-  /** Requires the next revival-looking user record to match `matcher` before later records publish. */
-  beginRevivalRound(matcher: (prompt: RevivalPrompt) => boolean): void {
+  /** Share only file position and identity. The new window owns its translator and participants. */
+  continueFrom(source: ChildSessionTailer): void {
+    this.seekingRevival = false
+    this.offset = source.cursor
+    this.fileIdentityValue = source.fileIdentity
+    this.prefixBytes = source.prefixBytes
+    this.prefixHash = source.prefixHash.copy()
+    this.createdAt = source.createdAt
+    this.cwd = source.cwd
+    this.sessionId = source.sessionId
+    this.transcript.setSessionId(this.sessionId)
+    this.seenEntryIds = source.seenEntryIds
+    source.seenEntryIds = new Set()
+  }
+
+  /** Without a trusted cursor, skip earlier messages until a verified revival boundary. */
+  beginRevivalRound(matcher: (prompt: RevivalPrompt, seeking: boolean) => boolean, seek = false): void {
+    this.seekingRevival = seek
     this.transcript.startNewRound()
     this.awaitingRevival = true
     this.revivalMatcher = matcher
@@ -1065,6 +1082,7 @@ export class ChildSessionTailer {
       // own header (both carry ISO timestamps). That history is the parent's, not the child's.
       if (this.createdAt && typeof entry.timestamp === 'string' && entry.timestamp < this.createdAt) return
 
+      if (this.seekingRevival && entry.type !== 'message') return
       const branch = {
         entryId: nonEmptyString(entry.id),
         parentId: typeof entry.parentId === 'string' ? entry.parentId : entry.parentId === null ? null : undefined
@@ -1100,7 +1118,8 @@ export class ChildSessionTailer {
         if (userInspection?.kind === 'visible') {
           const parsed = parseRevivalPrompt(userInspection.text)
           if (parsed !== null || looksLikeRevivalPrompt(userInspection.text)) {
-            if (parsed && this.revivalMatcher?.(parsed)) {
+            if (parsed && this.revivalMatcher?.(parsed, this.seekingRevival)) {
+              this.seekingRevival = false
               this.awaitingRevival = false
               this.revivalMatcher = null
               this.revivalOutcome = 'verified'
@@ -1108,6 +1127,7 @@ export class ChildSessionTailer {
             }
           }
         }
+        if (this.seekingRevival) return
         this.awaitingRevival = false
         this.revivalMatcher = null
         this.revivalOutcome = 'failed'

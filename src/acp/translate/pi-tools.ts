@@ -1,5 +1,7 @@
 import type { ToolCallContent, ToolCallLocation, ToolKind } from '@agentclientprotocol/sdk/unstable'
-import { isAbsolute, resolve as resolvePath } from 'node:path'
+import { homedir } from 'node:os'
+import { fileURLToPath } from 'node:url'
+import { basename, dirname, isAbsolute, resolve as resolvePath } from 'node:path'
 
 export function getToolPath(args: unknown): string | undefined {
   const record = args as { path?: unknown; file_path?: unknown } | null | undefined
@@ -8,16 +10,36 @@ export function getToolPath(args: unknown): string | undefined {
   return undefined
 }
 
+export function toToolCallTitle(toolName: string, locations: ToolCallLocation[] | undefined): string {
+  const path = locations?.[0]?.path
+  if (toolName !== 'read' || !path) return toolName
+
+  // Zed renders the title as Markdown. Keep paths literal and on one line.
+  const label = (text: string) => text.replace(/[\r\n\t]+/g, ' ').replace(/[\\`*_[\]<>]/g, '\\$&')
+  const skill = basename(path) === 'SKILL.md' ? basename(dirname(path)) : undefined
+  if (skill) return `read skill ${label(skill)} · ${label(path)}`
+  return `read ${label(path)}`
+}
+
 export function toToolCallLocations(
   toolName: string,
   args: unknown,
   cwd: string,
   line?: number
 ): ToolCallLocation[] | undefined {
-  const path = getToolPath(args)
+  let path = getToolPath(args)
   if (!path) return undefined
 
   if (toolName === 'read') {
+    if (!path.trim()) return undefined
+    if (path === '~' || path.startsWith('~/')) path = homedir() + path.slice(1)
+    else if (path.startsWith('file://')) {
+      try {
+        path = fileURLToPath(path)
+      } catch {
+        return undefined
+      }
+    }
     // pi's offset and ACP's line are both 1-based.
     const offset = (args as { offset?: unknown }).offset
     line = typeof offset === 'number' && Number.isSafeInteger(offset) && offset > 0 ? offset : undefined

@@ -519,7 +519,6 @@ type PendingFinalTail = {
   attempts: number
   /** Only a live-confirmed status may be reported after the delayed tail completes. */
   confirmed: boolean
-  token?: symbol
 }
 
 type Child = {
@@ -532,7 +531,6 @@ type Child = {
   trustedFilePath?: string
   fileIdentity?: { dev: number; ino: number }
   launchIndex?: number
-  launchToolCallId: string
   announced: boolean
   sent: { title?: string; description?: string; cwd?: string }
   status?: ChildStatus
@@ -559,10 +557,6 @@ type Child = {
   runIds: Set<string>
   mergeStopped: boolean
   activeRoundRun: Run | null
-  activeToken?: symbol
-  roundSeq: number
-  roundUserMessagesSent: Set<string>
-  roundFallbacksSent: Set<string>
   roundVisible: boolean
   roundBoundaryVerified: boolean
   roundSnapshot?: SubagentChildSnapshot
@@ -589,11 +583,9 @@ type Run = {
   statusReadFailures: number
   cancelled: boolean
   truncated: boolean
-  token: symbol
-  reusedChild?: Child
+  resumeSourceId?: string
   reuseDecided?: boolean
   publicResumeMessage?: string
-  reuseFallbackOnly?: boolean
   resultHint?: SubagentChildSnapshot
   replayPlan?: ReplayRoundPlan
 }
@@ -609,8 +601,6 @@ export type SubagentReplayCall = {
 
 type ReplayRoundPlan = {
   kind: 'launch' | 'resume'
-  reuseEntry: boolean
-  boundaryVerified: boolean
   publishFile: boolean
   segmentEnd?: number
   fallbackOnly: boolean
@@ -716,8 +706,7 @@ export class SubagentTracker {
       background: resumeArgs ? true : record?.async === true,
       statusReadFailures: 0,
       cancelled: false,
-      truncated: false,
-      token: Symbol(toolCallId)
+      truncated: false
     })
   }
 
@@ -985,8 +974,6 @@ export class SubagentTracker {
       for (const resume of entry.resumes) {
         this.replayPlans.set(resume.toolCallId, {
           kind: 'resume',
-          reuseEntry: true,
-          boundaryVerified: resume.verifiedBoundary,
           publishFile: resume.publishFile,
           segmentEnd: resume.segmentEnd,
           fallbackOnly: resume.fallbackOnly,
@@ -996,8 +983,6 @@ export class SubagentTracker {
       const firstBoundary = candidates[0]?.offset
       this.replayPlans.set(entry.launchToolCallId, {
         kind: 'launch',
-        reuseEntry: false,
-        boundaryVerified: firstBoundary !== undefined,
         publishFile: firstBoundary !== undefined,
         segmentEnd: firstBoundary,
         fallbackOnly: firstBoundary === undefined,
@@ -1025,19 +1010,16 @@ export class SubagentTracker {
     if (active && plan && (plan.fallbackOnly || !plan.publishFile)) {
       for (const child of active.children.values()) {
         if (plan.kind === 'resume' && child.activeRoundRun === active) {
-          this.sendRoundFallback(child, active, child.status ?? 'unknown')
+          this.sendRoundFallback(child, child.status ?? 'unknown')
         } else if (plan.kind === 'launch' && !child.fallbackSent) {
           this.sendFallback(child)
         }
       }
     }
-    if (plan?.superseded) {
-      const current = this.runs.get(toolCallId)
-      if (current) {
-        for (const child of current.children.values()) {
-          if (child.activeRoundRun === current) child.activeRoundRun = null
-        }
-        this.runs.delete(toolCallId)
+    if (active && plan?.superseded) {
+      for (const child of active.children.values()) {
+        this.pendingFinalTails.delete(child)
+        if (child.activeRoundRun === active) child.activeRoundRun = null
       }
     }
   }
@@ -1097,7 +1079,6 @@ export class SubagentTracker {
     if (child.registered) return
     child.registered = true
     child.summaryBatch = run.batch
-    child.launchToolCallId = run.toolCallId
     this.retainedChildren.set(child.sessionId, child)
   }
 
@@ -1133,23 +1114,9 @@ export class SubagentTracker {
     return safeDisplayText(rawArgs.message)
   }
 
-  private emitRoundUserMessage(child: Child, run: Run): void {
-    if (!child.roundUserMessagesSent.has(run.toolCallId)) {
-      child.roundUserMessagesSent.add(run.toolCallId)
-      const text = run.publicResumeMessage ?? DELEGATION_LABEL
-      this.publish(child.sessionId, {
-        sessionUpdate: 'session_message',
-        messageId: `subagent-round:${child.sessionId}:${child.roundSeq}`,
-        ...this.participants(child),
-        content: [{ type: 'text', text }]
-      })
-    }
-  }
-
-  private sendRoundFallback(child: Child, run: Run, status: ChildStatus): void {
-    if (child.roundFallbacksSent.has(run.toolCallId)) return
-    child.roundFallbacksSent.add(run.toolCallId)
-    this.emitRoundUserMessage(child, run)
+  private sendRoundFallback(child: Child, status: ChildStatus): void {
+    if (child.fallbackSent) return
+    child.fallbackSent = true
     const snapshot = child.roundSnapshot
     const result = hasHiddenMarker(snapshot)
       ? undefined
@@ -1172,7 +1139,7 @@ export class SubagentTracker {
     })
   }
 
-  private tryReuseResume(
+  private tryContinueCursor(
     run: Run,
     status: AsyncStatusRecord,
     children: SubagentChildSnapshot[]
@@ -1205,49 +1172,17 @@ export class SubagentTracker {
     }
     if (size < child.tailer.cursor) return 'none'
 
-    const replayPlan = run.replayPlan
-    if (run.batch !== child.summaryBatch) {
-      if (run.batch.children.size === 0) this.batches.delete(run.batch)
-      run.batch = child.summaryBatch
-    }
-    child.summaryBatch.final = false
-    child.activeRoundRun = run
-    child.activeToken = run.token
-    child.roundSeq += 1
-    child.roundVisible = false
-    child.roundBoundaryVerified = false
-    child.roundSnapshot = run.resultHint ? mergeDefined({ ...children[0]! }, run.resultHint) : { ...children[0]! }
-    child.status = 'running'
-    child.startedAt = this.now()
-    child.endedAt = undefined
-    child.durationMs = undefined
-    child.runIds.add(relation.sourceRunId)
-    if (run.asyncId) child.runIds.add(run.asyncId)
-    run.reusedChild = child
-    run.publicResumeMessage = this.resumeDisplayText(args.raw)
-    const planFallback =
-      replayPlan !== undefined &&
-      replayPlan.kind === 'resume' &&
-      replayPlan.reuseEntry &&
-      (!replayPlan.publishFile || replayPlan.fallbackOnly || !replayPlan.boundaryVerified)
-    run.reuseFallbackOnly = child.mergeStopped || planFallback
-    if (planFallback) child.mergeStopped = true
+    // Only the file cursor follows the lineage. A new ACP session keeps its own status,
+    // delegation, metadata and summary, even when the underlying Pi file is shared.
+    const next = this.child(run, children[0]!)
+    if (!next.tailer || next.tailer.path !== canonical) return 'none'
+    next.tailer.continueFrom(child.tailer)
+    next.mergeStopped = child.mergeStopped
+    next.runIds = child.runIds
+    next.reusableOrdinaryAsync = true
     this.pendingFinalTails.delete(child)
-    run.children.set(child.mapKey, child)
-    for (const id of this.snapshotIdentifiers({ ...children[0]!, key: child.mapKey })) {
-      run.aliases.set(id, child.mapKey)
-    }
-    if (run.reuseFallbackOnly) {
-      this.emitRoundUserMessage(child, run)
-    } else {
-      const expectation: RevivalExpectation = {
-        sourceRunId: relation.sourceRunId,
-        canonicalSessionFile: child.trustedFilePath,
-        parentCwd: this.parentCwd,
-        publicMessage: typeof args.raw.message === 'string' ? args.raw.message : undefined
-      }
-      child.tailer.beginRevivalRound((prompt: RevivalPrompt) => revivalPromptMatches(prompt, expectation))
-    }
+    this.retainedChildren.delete(child.sessionId)
+    this.registerRetainedChild(run, next, status.runId)
     return 'reused'
   }
 
@@ -1289,12 +1224,11 @@ export class SubagentTracker {
     const live = !run.replayed || this.replayResumed
     for (const snapshot of snapshots) {
       const child = this.child(run, snapshot, positionalTaskLaunch)
-      if (child.activeToken && child.activeToken !== run.token) continue
       if (opts.ordinaryAsync) child.reusableOrdinaryAsync = true
       if (run.kind === 'launch') {
         this.registerRetainedChild(run, child, opts.statusRunId)
       }
-      if (run.reusedChild === child) {
+      if (run.resumeSourceId) {
         child.roundSnapshot = mergeDefined({ ...(child.roundSnapshot ?? snapshot) }, snapshot)
         if (run.resultHint) child.roundSnapshot = mergeDefined({ ...child.roundSnapshot }, run.resultHint)
       }
@@ -1348,7 +1282,6 @@ export class SubagentTracker {
           }
     )
     for (const child of run.children.values()) {
-      if (child.activeToken && child.activeToken !== run.token) continue
       if (child.status === undefined || child.status === 'running') {
         const status: ChildStatus = terminal
           ? 'unknown'
@@ -1519,17 +1452,12 @@ export class SubagentTracker {
         metadataCardCreated: false,
         delegations: [],
         seenDelegationIds: new Set(),
-        launchToolCallId: run.toolCallId,
         reusableOrdinaryAsync: false,
         registered: false,
         summaryBatch: run.batch,
         runIds: new Set(),
         mergeStopped: false,
         activeRoundRun: run,
-        activeToken: run.token,
-        roundSeq: 0,
-        roundUserMessagesSent: new Set(),
-        roundFallbacksSent: new Set(),
         roundVisible: false,
         roundBoundaryVerified: false
       }
@@ -1601,7 +1529,25 @@ export class SubagentTracker {
               if (firstUserEntry) child.hiddenUserEntrySeen = true
             }
           })
-          if (run.kind === 'resume' && !run.reusedChild) child.tailer.consumeAnyRevivalWrappers()
+          if (run.resumeSourceId && run.resume) {
+            const expectation: RevivalExpectation = {
+              sourceRunId: run.resumeSourceId,
+              canonicalSessionFile: validated,
+              parentCwd: this.parentCwd,
+              publicMessage: typeof run.resume.args.raw.message === 'string' ? run.resume.args.raw.message : undefined
+            }
+            let unique: boolean | undefined
+            child.tailer.beginRevivalRound((prompt: RevivalPrompt, seeking: boolean) => {
+              if (!revivalPromptMatches(prompt, expectation)) return false
+              if (!seeking) return true
+              // Without a cursor, identical requests in the file cannot be assigned safely.
+              unique ??=
+                scanRevivalCandidates(validated).filter(
+                  candidate => candidate.parsed && revivalPromptMatches(candidate.parsed, expectation)
+                ).length === 1
+              return unique
+            }, true)
+          } else if (run.kind === 'resume') child.tailer.consumeAnyRevivalWrappers()
         }
       }
     }
@@ -1707,6 +1653,16 @@ export class SubagentTracker {
     if (!run.asyncDir) return
     const result = this.readTrustedAsyncStatus(run, run.asyncDir)
     const historical = run.replayed && !this.replayResumed
+    if (!historical && run.replayPlan?.superseded) {
+      // Confirm the old window after load, without reopening its finished transcript.
+      for (const child of run.children.values()) {
+        const snapshot = result.kind === 'ok' ? result.children.find(item => item.key === child.mapKey) : undefined
+        child.statusConfirmed = snapshot !== undefined
+        this.announce(child, snapshot?.status === 'running' ? 'unknown' : (snapshot?.status ?? 'unknown'))
+      }
+      this.runs.delete(run.toolCallId)
+      return
+    }
     if (result.kind === 'rejected') {
       if (!historical) this.settle(run, [], 'unknown')
       return
@@ -1720,17 +1676,16 @@ export class SubagentTracker {
     run.statusReadFailures = 0
     const { status, children } = result
     if (status.truncated) run.truncated = true
-    if (run.kind === 'resume' && !run.reusedChild && !run.reuseDecided) {
-      const reuse = this.tryReuseResume(run, status, children)
-      if (reuse === 'rejected-overlap') {
-        run.reuseDecided = true
-        if (run.children.size === 0) {
+    if (run.resume && !run.reuseDecided) {
+      run.reuseDecided = true
+      if (status.resumeRelation.kind === 'child') {
+        run.resumeSourceId = status.resumeRelation.sourceRunId
+        run.publicResumeMessage = this.resumeDisplayText(run.resume.args.raw)
+        if (this.tryContinueCursor(run, status, children) === 'rejected-overlap') {
           this.runs.delete(run.toolCallId)
           this.refreshSummary()
           return
         }
-      } else if (reuse === 'none') {
-        run.reuseDecided = true
       }
     }
     const ordinaryAsync = run.kind === 'launch' && status.ordinaryAsyncSingle && !run.truncated
@@ -1911,30 +1866,22 @@ export class SubagentTracker {
   /** Publishes the transcript the child wrote since the last read, after the metadata it changed. */
   private tail(child: Child, final = false, status?: ChildStatus): void {
     const run = child.activeRoundRun
-    const reusedRound = run?.reusedChild === child
     const plan = run?.replayed ? run.replayPlan : undefined
     const planSkipsFile = plan !== undefined && (!plan.publishFile || plan.fallbackOnly)
     const updates =
-      reusedRound && run.reuseFallbackOnly
+      planSkipsFile || (child.roundSnapshot && child.mergeStopped)
         ? []
-        : planSkipsFile
-          ? []
-          : (child.tailer?.read(final, plan?.segmentEnd) ?? [])
+        : (child.tailer?.read(final, plan?.segmentEnd) ?? [])
     if (child.tailer?.integrityFailed || child.tailer?.revivalState === 'failed') child.mergeStopped = true
     if (child.tailer) {
       const tailMetadata = metadataSnapshotFromState(child.tailer.metadata, 'jsonl')
       if (tailMetadata) child.metadata = mergeSubagentMetadata(child.metadata, tailMetadata).state
     }
-    if (reusedRound && !run.reuseFallbackOnly && child.tailer) {
-      if (child.mergeStopped || child.tailer.revivalState === 'failed') {
-        child.mergeStopped = true
-        child.roundBoundaryVerified = false
-      } else {
-        if (child.tailer.revivalState === 'verified' && !child.roundBoundaryVerified) {
-          child.roundBoundaryVerified = true
-          this.emitRoundUserMessage(child, run)
-        }
-        if (child.tailer.revivalState === 'pending') return
+    if (child.roundSnapshot) {
+      child.roundBoundaryVerified = child.tailer?.revivalState === 'verified'
+      if (!child.delegations.length) {
+        this.announce(child, status)
+        this.createDelegation(child, run?.publicResumeMessage ?? DELEGATION_LABEL, true)
       }
     }
     if (updates.length > 0) child.roundVisible = true
@@ -1995,7 +1942,7 @@ export class SubagentTracker {
   }
 
   private applyTaskHidden(child: Child): void {
-    if (!child.taskHidden) return
+    if (!child.taskHidden || child.roundSnapshot) return
     const first = child.delegations[0]
     if (!first || first.text === DELEGATION_LABEL) return
     first.text = DELEGATION_LABEL
@@ -2070,8 +2017,7 @@ export class SubagentTracker {
       this.publish(child.sessionId, delegationSessionMessage('child', this.participants(child), first.ids, publicTask))
       return
     }
-    // The parent already has the one fixed linked entry for this logical child; later rounds
-    // keep their child-side message without creating another parent entry.
+    // Later messages within this window share its existing parent link.
     this.publish(child.sessionId, update)
   }
 
@@ -2101,8 +2047,7 @@ export class SubagentTracker {
           status: resolved,
           partial,
           attempts: 0,
-          confirmed: child.statusConfirmed,
-          token: child.activeToken
+          confirmed: child.statusConfirmed
         })
       }
       this.schedule()
@@ -2113,10 +2058,9 @@ export class SubagentTracker {
   }
 
   private completeFinish(child: Child, status: ChildStatus, partial: boolean): void {
-    const run = child.activeRoundRun
-    if (run?.reusedChild === child) {
+    if (child.roundSnapshot) {
       if (!child.roundBoundaryVerified) child.mergeStopped = true
-      if (!child.roundVisible && !partial) this.sendRoundFallback(child, run, status)
+      if (!child.roundVisible && !partial) this.sendRoundFallback(child, status)
     } else if (!child.tailer?.hasMessages) {
       // A partial result has no output yet for a child that left no transcript; the final one does.
       if (!partial) this.sendFallback(child)
@@ -2126,10 +2070,6 @@ export class SubagentTracker {
 
   private retryPendingFinalTails(): void {
     for (const [child, pending] of [...this.pendingFinalTails]) {
-      if (child.activeToken && pending.token && child.activeToken !== pending.token) {
-        this.pendingFinalTails.delete(child)
-        continue
-      }
       this.tail(child, true)
       if (!child.tailer?.hasPendingLine || ++pending.attempts >= MAX_FINAL_TAIL_ATTEMPTS) {
         this.pendingFinalTails.delete(child)
